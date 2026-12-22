@@ -1,0 +1,6 @@
+{
+  "name": "Rush Fight",
+  "description": "Fast-paced left-right reflex martial arts arcade fighting game with unlockable arenas, fighter styles, combo chains, Rush Fury bursts, and boss duels.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
