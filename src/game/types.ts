@@ -7,7 +7,7 @@ export type GamePhase =
   | 'MATCH_END'
   | 'PAUSED';
 
-export type GameMode = 'duel' | 'training' | 'online';
+export type GameMode = 'duel' | 'training' | 'online' | 'local2p';
 
 export type AiDifficulty = 'rookie' | 'fighter' | 'master';
 
@@ -205,6 +205,7 @@ export interface HudState {
   p1Ducking: boolean;
   p1Guarding: boolean;
   throwTechPrompt: boolean;
+  throwTechDefender: 'p1' | 'p2' | null;
   winner: 'p1' | 'p2' | 'draw' | null;
   distance: number;
   onlineRole: OnlineRole | null;

@@ -134,7 +134,7 @@ export function CharacterSelect({
             >
               <div className="min-w-0">
                 <div className="text-[10px] font-semibold text-amber-400">
-                  {mode === 'training' ? 'Dummy' : 'CPU Rival'} {slot === 'p2' ? '· Picking' : ''}
+                  {mode === 'training' ? 'Dummy' : mode === 'local2p' ? 'Player 2' : 'CPU Rival'} {slot === 'p2' ? '· Picking' : ''}
                 </div>
                 <div className="font-display text-xl font-extrabold leading-none text-white">
                   <span className="font-sans text-[11px] font-medium text-slate-400 mr-1.5">
@@ -199,16 +199,16 @@ export function CharacterSelect({
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 pt-3 text-xs">
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-1">
-              {(['duel', 'training'] as GameMode[]).map((m) => (
+              {(['duel', 'local2p', 'training'] as GameMode[]).map((m) => (
                 <button
                   key={m}
                   type="button"
                   onClick={() => onSelectMode(m)}
-                  className={`rounded px-2.5 py-1.5 font-semibold capitalize whitespace-nowrap ${
+                  className={`rounded px-2.5 py-1.5 font-semibold whitespace-nowrap ${
                     mode === m ? 'bg-sky-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
                   }`}
                 >
-                  {m === 'duel' ? 'Duel CPU' : 'Training'}
+                  {m === 'duel' ? 'Duel CPU' : m === 'local2p' ? 'Local 2P' : 'Training'}
                 </button>
               ))}
             </div>

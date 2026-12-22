@@ -185,8 +185,9 @@ export class Rush3DEngine {
   private remoteTargetP1 = new THREE.Vector3(-1.65, 0, 0);
   private remoteTargetP2 = new THREE.Vector3(1.65, 0, 0);
 
-  // Input + Chord Detection for J+K Throw & U+I Special!
+  // Input + Chord Detection for Throws & Specials
   private keys = new Set<string>();
+  private heldCodes = new Set<string>();
   private touchMoveBack = false;
   private touchMoveFwd = false;
   private touchCrouch = false;
@@ -198,6 +199,15 @@ export class Rush3DEngine {
   private recentButtonTimes = new Map<'lp' | 'rp' | 'lk' | 'rk', number>();
   private chordTimer: number | null = null;
   private pendingSingleBtn: 'lp' | 'rp' | 'lk' | 'rk' | null = null;
+
+  // Independent P2 input state for Local 2P mode
+  private p2LastTapDir: 'left' | 'right' | null = null;
+  private p2LastTapTime = 0;
+  private p2QueuedDashBack = false;
+  private p2QueuedDashFwd = false;
+  private p2RecentButtonTimes = new Map<'lp' | 'rp' | 'lk' | 'rk', number>();
+  private p2ChordTimer: number | null = null;
+  private p2PendingSingleBtn: 'lp' | 'rp' | 'lk' | 'rk' | null = null;
 
   // AI brain state
   private aiDecisionTimer = 0;
@@ -693,21 +703,49 @@ export class Rush3DEngine {
     this.emitHud();
   }
 
-  private clearPendingChord(): void {
-    if (this.chordTimer !== null) {
-      window.clearTimeout(this.chordTimer);
-      this.chordTimer = null;
+  private clearPendingChord(side?: 'p1' | 'p2'): void {
+    if (!side || side === 'p1') {
+      if (this.chordTimer !== null) {
+        window.clearTimeout(this.chordTimer);
+        this.chordTimer = null;
+      }
+      this.pendingSingleBtn = null;
     }
-    this.pendingSingleBtn = null;
+    if (!side || side === 'p2') {
+      if (this.p2ChordTimer !== null) {
+        window.clearTimeout(this.p2ChordTimer);
+        this.p2ChordTimer = null;
+      }
+      this.p2PendingSingleBtn = null;
+    }
   }
 
-  private resolveDirectionalSlot(btn: 'lp' | 'rp' | 'lk' | 'rk'): MoveSlot {
-    const f = this.onlineRole === 'p2' ? this.p2 : this.p1;
-    const back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack;
-    const fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd;
-    const crouch = this.keys.has(' ') || this.touchCrouch;
+  private resolveDirectionalSlot(btn: 'lp' | 'rp' | 'lk' | 'rk', side?: 'p1' | 'p2'): MoveSlot {
+    const targetSide = side ?? (this.onlineRole === 'p2' ? 'p2' : 'p1');
+    const f = targetSide === 'p2' ? this.p2 : this.p1;
+    const isLocalP2 = this.mode === 'local2p' && targetSide === 'p2';
+    const isLocalP1In2P = this.mode === 'local2p' && targetSide === 'p1';
 
-    // Chain checks first (J->J, J->K, K->J, U->I)
+    let back = false;
+    let fwd = false;
+    let crouch = false;
+
+    if (isLocalP2) {
+      // P2 stands on the right facing left: ArrowLeft = forward, ArrowRight = back/block
+      fwd = this.keys.has('arrowleft');
+      back = this.keys.has('arrowright');
+      crouch = this.heldCodes.has('ShiftRight') || this.keys.has('/') || this.heldCodes.has('Numpad0');
+    } else if (isLocalP1In2P) {
+      back = this.keys.has('a') || this.touchMoveBack;
+      fwd = this.keys.has('d') || this.touchMoveFwd;
+      crouch = this.keys.has(' ') || this.heldCodes.has('ShiftLeft') || this.touchCrouch;
+    } else {
+      back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack;
+      fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd;
+      crouch = this.keys.has(' ') || this.touchCrouch;
+    }
+
+    // Chain checks first (1->1, 1->2, 2->1, 3->4)
     if (f.move) {
       if (f.move.slot === 'lp' && btn === 'lp') return 'lp_chain';
       if (f.move.slot === 'lp' && btn === 'rp') return 'lp_rp';
@@ -749,20 +787,22 @@ export class Rush3DEngine {
     });
   }
 
-  private handleAttackButtonDown(btn: 'lp' | 'rp' | 'lk' | 'rk'): void {
+  private handleAttackButtonDown(btn: 'lp' | 'rp' | 'lk' | 'rk', side: 'p1' | 'p2' = 'p1'): void {
     const now = performance.now();
-    this.recentButtonTimes.set(btn, now);
+    const isP2Local = this.mode === 'local2p' && side === 'p2';
+    const times = isP2Local ? this.p2RecentButtonTimes : this.recentButtonTimes;
+    times.set(btn, now);
 
-    // Check simultaneous J + K chord (1+2 THROW!)
-    const lpTime = this.recentButtonTimes.get('lp') ?? 0;
-    const rpTime = this.recentButtonTimes.get('rp') ?? 0;
+    // Check simultaneous 1+2 chord (Throw / Throw Break)
+    const lpTime = times.get('lp') ?? 0;
+    const rpTime = times.get('rp') ?? 0;
     if ((btn === 'lp' || btn === 'rp') && Math.abs(lpTime - rpTime) <= CHORD_WINDOW_MS) {
-      this.clearPendingChord();
-      this.recentButtonTimes.delete('lp');
-      this.recentButtonTimes.delete('rp');
+      this.clearPendingChord(isP2Local ? 'p2' : 'p1');
+      times.delete('lp');
+      times.delete('rp');
 
-      const localId = this.onlineRole ?? 'p1';
-      if (this.pendingThrow && this.pendingThrow.defenderId === localId) {
+      const defenderTarget = this.mode === 'local2p' ? side : this.onlineRole ?? 'p1';
+      if (this.pendingThrow && this.pendingThrow.defenderId === defenderTarget) {
         if (this.mode === 'online' && this.onlineRole === 'p2') {
           this.sendGuestAction({ throwBreak: true });
         } else {
@@ -772,54 +812,66 @@ export class Rush3DEngine {
         if (this.mode === 'online' && this.onlineRole === 'p2') {
           this.sendGuestAction({ moveSlot: 'throw_12' });
         } else {
-          this.queueSlot(this.p1, 'throw_12');
+          this.queueSlot(isP2Local ? this.p2 : this.p1, 'throw_12');
         }
       }
       return;
     }
 
-    // Check simultaneous U + I chord (3+4 SPECIAL / HOMING!)
-    const lkTime = this.recentButtonTimes.get('lk') ?? 0;
-    const rkTime = this.recentButtonTimes.get('rk') ?? 0;
+    // Check simultaneous 3+4 chord (Homing / Signature Special)
+    const lkTime = times.get('lk') ?? 0;
+    const rkTime = times.get('rk') ?? 0;
     if ((btn === 'lk' || btn === 'rk') && Math.abs(lkTime - rkTime) <= CHORD_WINDOW_MS) {
-      this.clearPendingChord();
-      this.recentButtonTimes.delete('lk');
-      this.recentButtonTimes.delete('rk');
+      this.clearPendingChord(isP2Local ? 'p2' : 'p1');
+      times.delete('lk');
+      times.delete('rk');
       if (this.mode === 'online' && this.onlineRole === 'p2') {
         this.sendGuestAction({ moveSlot: 'special_34' });
       } else {
-        this.queueSlot(this.p1, 'special_34');
+        this.queueSlot(isP2Local ? this.p2 : this.p1, 'special_34');
       }
       return;
     }
 
-    const activeFighter = this.onlineRole === 'p2' ? this.p2 : this.p1;
-    // If chaining smoothly mid-move, execute immediately without waiting for chord timer
+    const activeFighter = isP2Local ? this.p2 : this.onlineRole === 'p2' ? this.p2 : this.p1;
     if (activeFighter.move) {
-      const slot = this.resolveDirectionalSlot(btn);
+      const slot = this.resolveDirectionalSlot(btn, isP2Local ? 'p2' : undefined);
       if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ moveSlot: slot });
-      else this.queueSlot(this.p1, slot);
+      else this.queueSlot(isP2Local ? this.p2 : this.p1, slot);
       return;
     }
 
-    // Brief 48ms chord grace window so human J+K & U+I presses trigger 100% reliably
-    this.clearPendingChord();
-    this.pendingSingleBtn = btn;
-    this.chordTimer = window.setTimeout(() => {
-      const fireBtn = this.pendingSingleBtn;
-      this.pendingSingleBtn = null;
-      this.chordTimer = null;
-      if (fireBtn && this.phase === 'FIGHTING') {
-        const slot = this.resolveDirectionalSlot(fireBtn);
-        if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ moveSlot: slot });
-        else this.queueSlot(this.p1, slot);
-      }
-    }, 48);
+    if (isP2Local) {
+      this.clearPendingChord('p2');
+      this.p2PendingSingleBtn = btn;
+      this.p2ChordTimer = window.setTimeout(() => {
+        const fireBtn = this.p2PendingSingleBtn;
+        this.p2PendingSingleBtn = null;
+        this.p2ChordTimer = null;
+        if (fireBtn && this.phase === 'FIGHTING') {
+          this.queueSlot(this.p2, this.resolveDirectionalSlot(fireBtn, 'p2'));
+        }
+      }, 48);
+    } else {
+      this.clearPendingChord('p1');
+      this.pendingSingleBtn = btn;
+      this.chordTimer = window.setTimeout(() => {
+        const fireBtn = this.pendingSingleBtn;
+        this.pendingSingleBtn = null;
+        this.chordTimer = null;
+        if (fireBtn && this.phase === 'FIGHTING') {
+          const slot = this.resolveDirectionalSlot(fireBtn, this.mode === 'local2p' ? 'p1' : undefined);
+          if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ moveSlot: slot });
+          else this.queueSlot(this.p1, slot);
+        }
+      }, 48);
+    }
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
     if (e.repeat) return;
     const key = e.key.toLowerCase();
+    const code = e.code;
 
     if (key === 'escape' || key === 'p') {
       if (this.phase === 'FIGHTING' || this.phase === 'PAUSED') {
@@ -845,18 +897,70 @@ export class Rush3DEngine {
       key === 'arrowdown' ||
       key === 'arrowleft' ||
       key === 'arrowright' ||
-      key === ' '
+      key === ' ' ||
+      key === '/'
     ) {
       e.preventDefault();
     }
 
     this.keys.add(key);
+    this.heldCodes.add(code);
 
     if (this.phase !== 'FIGHTING') return;
     combatSound.unlock();
 
-    // Double-tap dash detection
     const now = performance.now();
+
+    if (this.mode === 'local2p') {
+      // P1 double-tap dash (A / D)
+      if (key === 'a') {
+        if (this.lastTapDir === 'left' && now - this.lastTapTime < 240) this.queuedDashBack = true;
+        this.lastTapDir = 'left';
+        this.lastTapTime = now;
+      } else if (key === 'd') {
+        if (this.lastTapDir === 'right' && now - this.lastTapTime < 240) this.queuedDashFwd = true;
+        this.lastTapDir = 'right';
+        this.lastTapTime = now;
+      }
+
+      // P2 double-tap dash (ArrowLeft = forward, ArrowRight = back)
+      if (key === 'arrowleft') {
+        if (this.p2LastTapDir === 'left' && now - this.p2LastTapTime < 240) this.p2QueuedDashFwd = true;
+        this.p2LastTapDir = 'left';
+        this.p2LastTapTime = now;
+      } else if (key === 'arrowright') {
+        if (this.p2LastTapDir === 'right' && now - this.p2LastTapTime < 240) this.p2QueuedDashBack = true;
+        this.p2LastTapDir = 'right';
+        this.p2LastTapTime = now;
+      }
+
+      // P1 attacks: F(LP) G(RP) R(LK) T(RK), F+G or H (Throw), R+T or Y (Special)
+      if (key === 'f') this.handleAttackButtonDown('lp', 'p1');
+      else if (key === 'g') this.handleAttackButtonDown('rp', 'p1');
+      else if (key === 'r') this.handleAttackButtonDown('lk', 'p1');
+      else if (key === 't') this.handleAttackButtonDown('rk', 'p1');
+      else if (key === 'h') {
+        if (this.pendingThrow && this.pendingThrow.defenderId === 'p1') this.breakThrow();
+        else this.queueSlot(this.p1, 'throw_12');
+      } else if (key === 'y') {
+        this.queueSlot(this.p1, 'special_34');
+      }
+
+      // P2 attacks: J/Num4(LP) K/Num5(RP) U/Num1(LK) I/Num2(RK), J+K or O/Num6(Throw), U+I or L/Num3(Special)
+      else if (key === 'j' || code === 'Numpad4') this.handleAttackButtonDown('lp', 'p2');
+      else if (key === 'k' || code === 'Numpad5') this.handleAttackButtonDown('rp', 'p2');
+      else if (key === 'u' || code === 'Numpad1') this.handleAttackButtonDown('lk', 'p2');
+      else if (key === 'i' || code === 'Numpad2') this.handleAttackButtonDown('rk', 'p2');
+      else if (key === 'o' || code === 'Numpad6') {
+        if (this.pendingThrow && this.pendingThrow.defenderId === 'p2') this.breakThrow();
+        else this.queueSlot(this.p2, 'throw_12');
+      } else if (key === 'l' || code === 'Numpad3') {
+        this.queueSlot(this.p2, 'special_34');
+      }
+      return;
+    }
+
+    // Single-player / Online double-tap dash detection
     if (key === 'a' || key === 'arrowleft') {
       if (this.lastTapDir === 'left' && now - this.lastTapTime < 240) {
         this.queuedDashBack = true;
@@ -871,18 +975,19 @@ export class Rush3DEngine {
       this.lastTapTime = now;
     }
 
-    // Authentic 4-button Tekken layout (plus J+K throw & U+I special chords!)
-    if (key === 'j') this.handleAttackButtonDown('lp');
-    else if (key === 'k') this.handleAttackButtonDown('rp');
-    else if (key === 'u') this.handleAttackButtonDown('lk');
-    else if (key === 'i') this.handleAttackButtonDown('rk');
-    else if (key === 'l') this.triggerMoveSlot('crouch_lk'); // convenience shortcut
-    else if (key === 'o') this.triggerMoveSlot('throw_12');  // convenience shortcut
+    // Authentic 4-button layout (plus J+K throw & U+I special chords!)
+    if (key === 'j') this.handleAttackButtonDown('lp', 'p1');
+    else if (key === 'k') this.handleAttackButtonDown('rp', 'p1');
+    else if (key === 'u') this.handleAttackButtonDown('lk', 'p1');
+    else if (key === 'i') this.handleAttackButtonDown('rk', 'p1');
+    else if (key === 'l') this.triggerMoveSlot('crouch_lk');
+    else if (key === 'o') this.triggerMoveSlot('throw_12');
     else if (key === 'r' && this.mode === 'training') this.resetTrainingPositions();
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
     this.keys.delete(e.key.toLowerCase());
+    this.heldCodes.delete(e.code);
   }
 
   private queueSlot(f: FighterState, slot: MoveSlot): void {
@@ -1153,7 +1258,11 @@ export class Rush3DEngine {
         if (this.p1Rounds >= 2 || this.p2Rounds >= 2) {
           this.phase = 'MATCH_END';
           this.winner = this.p1Rounds >= 2 ? 'p1' : 'p2';
-          this.bannerText = this.winner === 'p1' ? 'VICTORY' : 'DEFEAT';
+          if (this.mode === 'local2p') {
+            this.bannerText = this.winner === 'p1' ? 'P1 WINS' : 'P2 WINS';
+          } else {
+            this.bannerText = this.winner === 'p1' ? 'VICTORY' : 'DEFEAT';
+          }
           this.bannerSub = `${this.p1Rounds} – ${this.p2Rounds}`;
           this.emitHud();
         } else {
@@ -1197,7 +1306,7 @@ export class Rush3DEngine {
       return;
     }
 
-    if (this.mode === 'duel' || this.mode === 'online') {
+    if (this.mode === 'duel' || this.mode === 'online' || this.mode === 'local2p') {
       this.timerFrames = Math.max(0, this.timerFrames - 1);
       if (this.timerFrames === 0) {
         this.endRoundByTimeout();
@@ -1216,6 +1325,8 @@ export class Rush3DEngine {
     this.gatherP1Input();
     if (this.mode === 'online' && this.onlineRole === 'p1') {
       this.gatherRemoteP2Input();
+    } else if (this.mode === 'local2p') {
+      this.gatherLocalP2Input();
     } else {
       this.gatherAiInput();
     }
@@ -1226,7 +1337,7 @@ export class Rush3DEngine {
     this.checkAttackHit(this.p1, this.p2);
     this.checkAttackHit(this.p2, this.p1);
 
-    if ((this.mode === 'duel' || this.mode === 'online') && (this.p1.hp <= 0 || this.p2.hp <= 0)) {
+    if ((this.mode === 'duel' || this.mode === 'online' || this.mode === 'local2p') && (this.p1.hp <= 0 || this.p2.hp <= 0)) {
       this.endRoundByKO();
       this.maybeEmitHostSnapshot(true);
       return;
@@ -1236,21 +1347,43 @@ export class Rush3DEngine {
   }
 
   private gatherP1Input(): void {
-    const back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack;
-    const fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd;
-    const stepUp = this.keys.has('w') || this.keys.has('arrowup') || this.touchStepSide === -1;
-    const stepDown = this.keys.has('s') || this.keys.has('arrowdown') || this.touchStepSide === 1;
-    const crouch = this.keys.has(' ') || this.touchCrouch;
+    const isLocal2P = this.mode === 'local2p';
+    const back = this.keys.has('a') || (!isLocal2P && this.keys.has('arrowleft')) || this.touchMoveBack;
+    const fwd = this.keys.has('d') || (!isLocal2P && this.keys.has('arrowright')) || this.touchMoveFwd;
+    const stepUp = this.keys.has('w') || (!isLocal2P && this.keys.has('arrowup')) || this.touchStepSide === -1;
+    const stepDown = this.keys.has('s') || (!isLocal2P && this.keys.has('arrowdown')) || this.touchStepSide === 1;
+    const crouch =
+      this.keys.has(' ') || (isLocal2P && this.heldCodes.has('ShiftLeft')) || this.touchCrouch;
 
     this.p1.moveAxisX = (fwd ? 1 : 0) - (back ? 1 : 0);
     this.p1.moveAxisZ = (stepDown ? 1 : 0) - (stepUp ? 1 : 0);
     this.p1.holdingBack = back && !fwd;
     this.p1.holdingFwd = fwd && !back;
     this.p1.holdingCrouch = crouch;
-    this.p1.wantDashBack = this.queuedDashBack || (this.keys.has('shift') && back);
-    this.p1.wantDashFwd = this.queuedDashFwd || (this.keys.has('shift') && fwd);
+    this.p1.wantDashBack = this.queuedDashBack || (!isLocal2P && this.keys.has('shift') && back);
+    this.p1.wantDashFwd = this.queuedDashFwd || (!isLocal2P && this.keys.has('shift') && fwd);
     this.queuedDashBack = false;
     this.queuedDashFwd = false;
+  }
+
+  private gatherLocalP2Input(): void {
+    // P2 stands on the right facing left: ArrowLeft = fwd, ArrowRight = back/block
+    const fwd = this.keys.has('arrowleft');
+    const back = this.keys.has('arrowright');
+    const stepUp = this.keys.has('arrowup');
+    const stepDown = this.keys.has('arrowdown');
+    const crouch = this.heldCodes.has('ShiftRight') || this.keys.has('/') || this.heldCodes.has('Numpad0');
+
+    this.p2.moveAxisX = (fwd ? 1 : 0) - (back ? 1 : 0);
+    // Invert Z sign so ArrowUp steps into background (-Z) and ArrowDown toward camera (+Z) when facing left
+    this.p2.moveAxisZ = (stepUp ? 1 : 0) - (stepDown ? 1 : 0);
+    this.p2.holdingBack = back && !fwd;
+    this.p2.holdingFwd = fwd && !back;
+    this.p2.holdingCrouch = crouch;
+    this.p2.wantDashBack = this.p2QueuedDashBack;
+    this.p2.wantDashFwd = this.p2QueuedDashFwd;
+    this.p2QueuedDashBack = false;
+    this.p2QueuedDashFwd = false;
   }
 
   private gatherRemoteP2Input(): void {
@@ -2033,7 +2166,10 @@ export class Rush3DEngine {
       p1MoveName: this.p1.move?.name ?? '',
       p1Ducking: this.p1.holdingCrouch,
       p1Guarding: this.p1.holdingBack && !this.p1.move,
-      throwTechPrompt: Boolean(this.pendingThrow && this.pendingThrow.defenderId === (this.onlineRole ?? 'p1')),
+      throwTechPrompt: Boolean(
+        this.pendingThrow && (this.mode === 'local2p' || this.pendingThrow.defenderId === (this.onlineRole ?? 'p1')),
+      ),
+      throwTechDefender: this.pendingThrow?.defenderId ?? null,
       winner: this.winner,
       distance: dist,
       onlineRole: this.onlineRole,

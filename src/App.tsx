@@ -63,6 +63,7 @@ const INITIAL_HUD: HudState = {
   p1Ducking: false,
   p1Guarding: false,
   throwTechPrompt: false,
+  throwTechDefender: null,
   winner: null,
   distance: 3.3,
   onlineRole: null,
@@ -350,7 +351,7 @@ export default function App() {
               R.U.S.H.
             </h1>
             <p className="mt-2.5 text-sm sm:text-base font-medium text-slate-200 drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)]">
-              16 distinct fighters · 8 arenas · J+K throws · Online duels
+              16 distinct fighters · 8 arenas · Local 2P & Online duels
             </p>
 
             <div className="pointer-events-auto mt-6 flex flex-wrap items-center justify-center gap-2.5 rounded-xl border border-slate-600/50 bg-slate-950/88 p-3.5 shadow-2xl">
@@ -361,6 +362,14 @@ export default function App() {
               >
                 <Users className="h-4 w-4" />
                 Select Fighter
+              </button>
+              <button
+                type="button"
+                onClick={() => openSelect('local2p')}
+                className="flex h-12 items-center gap-2 rounded-lg bg-emerald-400 px-6 font-display text-2xl font-bold tracking-wider text-slate-950 hover:bg-emerald-300 whitespace-nowrap"
+              >
+                <Users className="h-4 w-4" />
+                Local 2P
               </button>
               <button
                 type="button"
@@ -585,13 +594,29 @@ export default function App() {
                 </div>
 
                 <div className="mt-1.5 flex min-h-[20px] items-center justify-between gap-2">
-                  {rightCombo >= 2 ? (
-                    <span className="font-display text-lg font-extrabold tracking-wide text-amber-300 tabular-nums drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
-                      {rightCombo} HIT · {rightComboDmg}
-                    </span>
-                  ) : (
-                    <span />
-                  )}
+                  <div className="flex items-center gap-2 font-mono text-[11px] font-semibold drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] whitespace-nowrap">
+                    {rightCombo >= 2 && (
+                      <span className="font-display text-lg font-extrabold tracking-wide text-amber-300 tabular-nums">
+                        {rightCombo} HIT · {rightComboDmg}
+                      </span>
+                    )}
+                    {hud.mode === 'local2p' && hud.p2Frame && (
+                      <>
+                        <span className="text-slate-200">{hud.p2Frame.moveName}</span>
+                        <span
+                          className={
+                            hud.p2Frame.advantage > 0
+                              ? 'text-emerald-300'
+                              : hud.p2Frame.advantage <= -11
+                                ? 'text-rose-400'
+                                : 'text-amber-300'
+                          }
+                        >
+                          {hud.p2Frame.advantage > 0 ? `+${hud.p2Frame.advantage}F` : `${hud.p2Frame.advantage}F`}
+                        </span>
+                      </>
+                    )}
+                  </div>
 
                   <div className="pointer-events-auto flex items-center gap-1.5">
                     <button
@@ -661,7 +686,11 @@ export default function App() {
           {hud.throwTechPrompt && (
             <div className="pointer-events-none fixed inset-x-0 top-1/3 z-30 flex justify-center">
               <div className="rounded-lg border border-amber-300 bg-slate-950/92 px-5 py-2 font-display text-2xl font-extrabold tracking-wider text-amber-300 shadow-2xl">
-                BREAK THROW · J+K
+                {hud.mode === 'local2p'
+                  ? hud.throwTechDefender === 'p1'
+                    ? 'P1 BREAK THROW · F+G'
+                    : 'P2 BREAK THROW · J+K'
+                  : 'BREAK THROW · J+K'}
               </div>
             </div>
           )}
@@ -678,7 +707,55 @@ export default function App() {
                 <span>{dockOpen ? 'Hide Controls' : 'Show Controls'}</span>
               </button>
 
-              {dockOpen && (
+              {dockOpen && hud.mode === 'local2p' && (
+                <div className="pointer-events-auto flex w-full max-w-[980px] flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-slate-950/92 px-4 py-2.5 text-xs shadow-2xl">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-display text-base font-extrabold tracking-wider text-sky-400">P1</span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Move</span> WASD
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Block</span> A
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Duck</span> Spc/LShift
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Hit</span> F/G/R/T
+                    </span>
+                    <span className="font-mono text-[11px] text-rose-300">
+                      Throw F+G/H
+                    </span>
+                    <span className="font-mono text-[11px] text-amber-300">
+                      Spec R+T/Y
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-display text-base font-extrabold tracking-wider text-amber-400">P2</span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Move</span> Arrows
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Block</span> →
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Duck</span> RShift or /
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      <span className="text-slate-400">Hit</span> J/K/U/I
+                    </span>
+                    <span className="font-mono text-[11px] text-rose-300">
+                      Throw J+K/O
+                    </span>
+                    <span className="font-mono text-[11px] text-amber-300">
+                      Spec U+I/L
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {dockOpen && hud.mode !== 'local2p' && (
                 <div className="pointer-events-auto flex w-full max-w-[980px] flex-wrap items-center justify-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 shadow-2xl">
                   <div className="flex items-center gap-1 border-r border-slate-800 pr-2">
                     <button
@@ -859,7 +936,7 @@ export default function App() {
                     <>
                       <button
                         type="button"
-                        onClick={() => handleFight('duel')}
+                        onClick={() => handleFight(selectedMode)}
                         className="flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-sky-500 font-display text-2xl font-bold tracking-wider text-slate-950 hover:bg-sky-400"
                       >
                         <RotateCcw className="h-5 w-5" />
