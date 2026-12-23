@@ -13,6 +13,14 @@ export type AiDifficulty = 'rookie' | 'fighter' | 'master';
 
 export type TrainingDummy = 'stand' | 'guard' | 'crouch' | 'sparring';
 
+export type InputDevice = 'keyboard' | 'gamepad';
+
+export type ThrowBreakType = '1' | '2' | '1+2';
+
+export type SetFormat = 'ft2' | 'ft3' | 'ft5' | 'endless';
+
+export type RimFlashKind = 'none' | 'guard' | 'parry' | 'break' | 'counter' | 'just';
+
 export type StageId =
   | 'spire'
   | 'courtyard'
@@ -65,25 +73,32 @@ export type PoseStyle =
   | 'knee_strike';
 
 export type MoveSlot =
-  | 'lp'          // J (1)
-  | 'lp_chain'    // J -> J (1,1)
-  | 'lp_rp'       // J -> K (1,2)
-  | 'rp'          // K (2)
-  | 'rp_chain'    // K -> J (2,1)
-  | 'lk'          // U (3)
-  | 'lk_chain'    // U -> I (3,4)
-  | 'rk'          // I (4)
-  | 'fwd_rp'      // D + K (f+2 Launcher / Power Mid)
-  | 'back_rp'     // A + K (b+2 Counter Hook / Armor Blow)
-  | 'crouch_lk'   // Space + U (d+3 Low Sweep)
-  | 'crouch_rk'   // Space + I (d+4 Low Poke)
-  | 'throw_12'    // J + K (1+2 Throw!)
-  | 'special_34'; // U + I (3+4 Homing / Signature Special!)
+  | 'lp'          // 1 (J)
+  | 'lp_chain'    // 1,1 (J->J)
+  | 'lp_rp'       // 1,2 (J->K)
+  | 'rp'          // 2 (K)
+  | 'rp_chain'    // 2,1 (K->J)
+  | 'lk'          // 3 (U)
+  | 'lk_chain'    // 3,4 (U->I)
+  | 'rk'          // 4 (I)
+  | 'fwd_rp'      // f+2 Launcher / Power Mid
+  | 'back_rp'     // b+2 Counter Hook / Safe Mid
+  | 'crouch_lk'   // d+3 Low Sweep
+  | 'crouch_rk'   // d+4 Quick Low Poke
+  | 'ws_rp'       // WS+2 While Standing Launcher
+  | 'ws_rk'       // WS+4 While Standing Mid Punish
+  | 'ff_rk'       // f,f+4 Dash Knee / Mid Approach
+  | 'cd_rp'       // f,n,d,df+2 Crouch-Dash Upper (Electric Just-Frame!)
+  | 'throw_13'    // 1+3 Left Throw (Break 1)
+  | 'throw_24'    // 2+4 Right Throw (Break 2)
+  | 'throw_12'    // 1+2 Steel Command Throw (Break 1+2)
+  | 'special_34'; // 3+4 Homing / Signature Special
 
 export interface MoveDefinition {
   slot: MoveSlot;
   name: string;
   input: string;
+  notation: string; // Authentic Tekken notation (e.g. f,n,d,df+2, WS+4, 1+3)
   height: HitHeight;
   startup: number; // frames at 60fps
   active: number;
@@ -105,8 +120,16 @@ export interface MoveDefinition {
   chainWindowStart?: number;
   hitstop: number;
   isSteelHand?: boolean;
+  throwBreak?: ThrowBreakType;
   pose: PoseStyle;
   note?: string;
+}
+
+export interface InputHistoryEntry {
+  dir: number;     // numpad 1..9 (5 = neutral, 8 = sidestep)
+  buttons: number; // bitmask: 1=LP, 2=RP, 4=LK, 8=RK
+  frames: number;
+  tag?: string;
 }
 
 export interface StageConfig {
@@ -167,8 +190,9 @@ export interface FrameReadout {
   height: HitHeight;
   startup: number;
   advantage: number;
-  outcome: 'HIT' | 'BLOCK' | 'COUNTER' | 'PUNISH' | 'EVADE' | 'DUCK' | 'THROW' | 'TECH';
+  outcome: 'HIT' | 'BLOCK' | 'COUNTER' | 'PUNISH' | 'EVADE' | 'DUCK' | 'THROW' | 'TECH' | 'LOW PARRY' | 'JUST';
   damage: number;
+  isUnsafe?: boolean;
 }
 
 export interface HudState {
@@ -204,16 +228,27 @@ export interface HudState {
   p1MoveName: string;
   p1Ducking: boolean;
   p1Guarding: boolean;
+  p1CrouchDash: boolean;
   throwTechPrompt: boolean;
   throwTechDefender: 'p1' | 'p2' | null;
+  throwBreakRequired: ThrowBreakType;
   winner: 'p1' | 'p2' | 'draw' | null;
   distance: number;
   onlineRole: OnlineRole | null;
   onlinePingMs: number | null;
+  p1InputHistory: InputHistoryEntry[];
+  p2InputHistory: InputHistoryEntry[];
+  p1Device: InputDevice;
+  p2Device: InputDevice;
+  gamepadCount: number;
+  slowMoActive: boolean;
+  setFormat: SetFormat;
+  p1SetWins: number;
+  p2SetWins: number;
 }
 
 export type OnlineRole = 'p1' | 'p2';
-export type OnlineRoomPhase = 'waiting' | 'lobby' | 'in_match';
+export type OnlineRoomPhase = 'waiting' | 'lobby' | 'between_games' | 'in_match';
 
 export interface OnlineLobbyState {
   roomCode: string;
@@ -230,6 +265,13 @@ export interface OnlineLobbyState {
   p2Ready: boolean;
   p1Rematch: boolean;
   p2Rematch: boolean;
+  setFormat: SetFormat;
+  p1SetWins: number;
+  p2SetWins: number;
+  gameNumber: number;
+  lastWinnerSlot: OnlineRole | null;
+  counterpickBy: OnlineRole | null;
+  swappedSides: boolean;
 }
 
 export interface OnlineInputState {
@@ -240,8 +282,11 @@ export interface OnlineInputState {
   holdingCrouch: boolean;
   wantDashBack?: boolean;
   wantDashFwd?: boolean;
+  wantCrouchDash?: boolean;
   moveSlot?: MoveSlot | null;
+  isJustFrame?: boolean;
   throwBreak?: boolean;
+  throwBreakBtn?: ThrowBreakType | 'any';
 }
 
 export interface OnlineFighterSnapshot {
@@ -259,9 +304,11 @@ export interface OnlineFighterSnapshot {
   juggleHits: number;
   moveSlot: MoveSlot | null;
   moveFrame: number;
+  moveJustFrame: boolean;
   hitstunFrames: number;
   blockstunFrames: number;
   dashFrames: number;
+  crouchDashFrames: number;
   sidestepFrames: number;
   sidestepSign: 1 | -1;
   moveAxisX: number;
@@ -270,6 +317,8 @@ export interface OnlineFighterSnapshot {
   comboCount: number;
   comboDamage: number;
   lastFrameReadout: FrameReadout | null;
+  rimFlashKind: RimFlashKind;
+  rimFlashFrames: number;
 }
 
 export interface OnlineMatchSnapshot {
@@ -286,6 +335,7 @@ export interface OnlineMatchSnapshot {
   calloutTone: 'gold' | 'crimson' | 'sky' | 'emerald';
   calloutKey: number;
   pendingThrowDefender: 'p1' | 'p2' | null;
+  pendingThrowBreak: ThrowBreakType;
   p1: OnlineFighterSnapshot;
   p2: OnlineFighterSnapshot;
   fx?: {
@@ -296,4 +346,3 @@ export interface OnlineMatchSnapshot {
     count: number;
   } | null;
 }
-

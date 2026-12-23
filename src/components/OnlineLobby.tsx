@@ -1,8 +1,15 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Check, Copy, List, Play, Wifi, WifiOff } from 'lucide-react';
+import { ArrowLeft, ArrowLeftRight, Check, Copy, Link2, List, Play, Trophy, Wifi, WifiOff } from 'lucide-react';
 import { STAGE_LIST } from '../game/moves';
 import { getCharacterById, ROSTER } from '../game/roster';
-import { OnlineLobbyState, StageId } from '../game/types';
+import { OnlineLobbyState, SetFormat, StageId } from '../game/types';
+
+const SET_FORMATS: Array<{ id: SetFormat; label: string }> = [
+  { id: 'ft2', label: 'FT2' },
+  { id: 'ft3', label: 'FT3' },
+  { id: 'ft5', label: 'FT5' },
+  { id: 'endless', label: '∞' },
+];
 
 interface OnlineLobbyProps {
   connected: boolean;
@@ -20,6 +27,8 @@ interface OnlineLobbyProps {
   onLeaveRoom: () => void;
   onSelectChar: (charId: string) => void;
   onSelectStage: (stageId: StageId) => void;
+  onSetFormat: (format: SetFormat) => void;
+  onSwapSides: () => void;
   onToggleReady: () => void;
   onOpenMoves: () => void;
   onBack: () => void;
@@ -41,18 +50,29 @@ export function OnlineLobby({
   onLeaveRoom,
   onSelectChar,
   onSelectStage,
+  onSetFormat,
+  onSwapSides,
   onToggleReady,
   onOpenMoves,
   onBack,
 }: OnlineLobbyProps) {
   const [joinCode, setJoinCode] = useState('');
   const [copied, setCopied] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const handleCopy = () => {
     if (!lobby) return;
     navigator.clipboard?.writeText(lobby.roomCode).catch(() => {});
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
+  };
+
+  const handleCopyLink = () => {
+    if (!lobby) return;
+    const url = `${window.location.origin}${window.location.pathname}?room=${lobby.roomCode}`;
+    navigator.clipboard?.writeText(url).catch(() => {});
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 1800);
   };
 
   const handleJoinSubmit = (e: React.FormEvent) => {
@@ -197,45 +217,123 @@ export function OnlineLobby({
         <div className="pointer-events-auto mx-auto w-full max-w-5xl rounded-xl border border-slate-600/70 bg-slate-950/92 p-3.5 sm:p-4 shadow-2xl">
           {/* Room Header & Players */}
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <div className={`rounded-lg border px-3 py-1.5 ${lobby.you === 'p1' ? 'border-sky-400 bg-sky-950/40' : 'border-slate-800 bg-slate-900'}`}>
                 <div className="text-[10px] font-semibold text-sky-400">
                   P1 · {lobby.p1Name} {lobby.p1Ready ? '· Ready' : ''}
                 </div>
-                <div className="font-display text-xl font-extrabold leading-none text-white">
-                  {p1Char.name}
+                <div className="flex items-baseline gap-2">
+                  <span className="font-display text-xl font-extrabold leading-none text-white">
+                    {p1Char.name}
+                  </span>
+                  {(lobby.p1SetWins > 0 || lobby.p2SetWins > 0) && (
+                    <span className="font-mono text-xs font-bold tabular-nums text-sky-300">
+                      {lobby.p1SetWins}
+                    </span>
+                  )}
                 </div>
               </div>
+
+              {(lobby.p1SetWins > 0 || lobby.p2SetWins > 0) && (
+                <div className="flex items-center gap-1 rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                  <Trophy className="h-3 w-3" />
+                  <span>G{lobby.gameNumber}</span>
+                </div>
+              )}
 
               <div className={`rounded-lg border px-3 py-1.5 ${lobby.you === 'p2' ? 'border-amber-400 bg-amber-950/40' : 'border-slate-800 bg-slate-900'}`}>
                 <div className="text-[10px] font-semibold text-amber-400">
                   P2 · {lobby.p2Connected ? lobby.p2Name : 'Waiting...'} {lobby.p2Ready ? '· Ready' : ''}
                 </div>
-                <div className="font-display text-xl font-extrabold leading-none text-white">
-                  {lobby.p2Connected ? p2Char.name : 'Open Slot'}
+                <div className="flex items-baseline gap-2">
+                  <span className="font-display text-xl font-extrabold leading-none text-white">
+                    {lobby.p2Connected ? p2Char.name : 'Open Slot'}
+                  </span>
+                  {(lobby.p1SetWins > 0 || lobby.p2SetWins > 0) && (
+                    <span className="font-mono text-xs font-bold tabular-nums text-amber-300">
+                      {lobby.p2SetWins}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center rounded-lg border border-slate-700 bg-slate-900 p-0.5">
+                {SET_FORMATS.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => onSetFormat(f.id)}
+                    className={`rounded px-2 py-1 text-[10px] font-bold uppercase transition-colors ${
+                      lobby.setFormat === f.id
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {oppConnected && (
+                <button
+                  type="button"
+                  onClick={onSwapSides}
+                  title="Swap P1 / P2 Sides"
+                  className="flex h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <ArrowLeftRight className="h-3.5 w-3.5 text-sky-400" />
+                  Swap
+                </button>
+              )}
+
+              <div className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1">
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                   Room
                 </span>
-                <span className="font-mono text-base font-bold tracking-widest text-amber-300">
+                <span className="font-mono text-sm font-bold tracking-widest text-amber-300">
                   {lobby.roomCode}
                 </span>
                 <button
                   type="button"
                   onClick={handleCopy}
                   aria-label="Copy room code"
+                  title="Copy room code"
                   className="flex h-6 w-6 items-center justify-center rounded text-slate-300 hover:bg-slate-800 hover:text-white"
                 >
                   {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                 </button>
+                <button
+                  type="button"
+                  onClick={handleCopyLink}
+                  aria-label="Copy invite link"
+                  title="Copy shareable invite link"
+                  className="flex h-6 items-center gap-1 rounded px-1.5 text-[10px] font-semibold text-sky-300 hover:bg-slate-800"
+                >
+                  {copiedLink ? <Check className="h-3 w-3 text-emerald-400" /> : <Link2 className="h-3 w-3" />}
+                  {copiedLink ? 'Copied' : 'Invite'}
+                </button>
               </div>
             </div>
           </div>
+
+          {lobby.phase === 'between_games' && lobby.counterpickBy && (
+            <div className="mb-2.5 flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-1.5 text-xs font-medium text-amber-200">
+              <span>
+                Between Games · Set Score{' '}
+                <strong className="font-mono tabular-nums text-white">
+                  {lobby.p1SetWins} – {lobby.p2SetWins}
+                </strong>{' '}
+                ({lobby.setFormat.toUpperCase()})
+              </span>
+              <span className="font-semibold text-amber-300">
+                {lobby.counterpickBy === lobby.you
+                  ? 'Your stage counterpick'
+                  : `${lobby.counterpickBy === 'p1' ? lobby.p1Name : lobby.p2Name} has stage counterpick`}
+              </span>
+            </div>
+          )}
 
           {errorMessage && (
             <div className="mb-2.5 rounded-lg border border-rose-500/50 bg-rose-950/60 px-3 py-1.5 text-xs font-medium text-rose-200">

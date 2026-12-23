@@ -3,6 +3,7 @@ import {
   OnlineLobbyState,
   OnlineMatchSnapshot,
   OnlineRole,
+  SetFormat,
   StageId,
 } from './types';
 
@@ -14,6 +15,10 @@ export interface OnlineMatchStartPayload {
   stageId: StageId;
   p1Name: string;
   p2Name: string;
+  setFormat?: SetFormat;
+  p1SetWins?: number;
+  p2SetWins?: number;
+  gameNumber?: number;
 }
 
 export interface OnlineClientHandlers {
@@ -249,6 +254,18 @@ export class OnlineClient {
 
   public selectStage(stageId: StageId): void {
     this.send({ type: 'select_stage', stageId });
+  }
+
+  public setFormat(format: SetFormat): void {
+    this.send({ type: 'set_format', format });
+  }
+
+  public swapSides(): void {
+    this.send({ type: 'swap_sides' });
+  }
+
+  public reportMatchResult(winner: 'p1' | 'p2'): void {
+    this.send({ type: 'match_result', winner });
   }
 
   public setReady(ready: boolean): void {

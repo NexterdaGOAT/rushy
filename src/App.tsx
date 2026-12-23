@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   ChevronDown,
   ChevronUp,
   Globe,
+  History,
   List,
   Pause,
   Play,
@@ -13,6 +15,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { CharacterSelect } from './components/CharacterSelect';
+import { InputHistoryRail } from './components/InputHistoryRail';
 import { MoveListModal } from './components/MoveListModal';
 import { OnlineLobby } from './components/OnlineLobby';
 import { OnlineClient } from './game/onlineClient';
@@ -62,12 +65,23 @@ const INITIAL_HUD: HudState = {
   p1MoveName: '',
   p1Ducking: false,
   p1Guarding: false,
+  p1CrouchDash: false,
   throwTechPrompt: false,
   throwTechDefender: null,
+  throwBreakRequired: '1+2',
   winner: null,
   distance: 3.3,
   onlineRole: null,
   onlinePingMs: null,
+  p1InputHistory: [],
+  p2InputHistory: [],
+  p1Device: 'keyboard',
+  p2Device: 'keyboard',
+  gamepadCount: 0,
+  slowMoActive: false,
+  setFormat: 'ft3',
+  p1SetWins: 0,
+  p2SetWins: 0,
 };
 
 const DOCK_BUTTONS: Array<{ slot: MoveSlot; short: string; key: string; accent?: string }> = [
@@ -85,12 +99,14 @@ export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<Rush3DEngine | null>(null);
   const onlineRef = useRef<OnlineClient | null>(null);
+  const pendingInviteCodeRef = useRef<string | null>(null);
 
   const [hud, setHud] = useState<HudState>(INITIAL_HUD);
   const [selectedMode, setSelectedMode] = useState<GameMode>('duel');
   const [muted, setMuted] = useState(false);
   const [moveListOpen, setMoveListOpen] = useState(false);
   const [dockOpen, setDockOpen] = useState(true);
+  const [historyVisible, setHistoryVisible] = useState(false);
 
   // Online lobby state
   const [onlineOpen, setOnlineOpen] = useState(false);
@@ -107,8 +123,29 @@ export default function App() {
     const mount = mountRef.current;
     if (!mount) return;
 
+    // Parse shareable ?room=CODE invite URL on boot
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawCode = params.get('room');
+      if (rawCode) {
+        const cleaned = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+        if (cleaned.length >= 4) {
+          pendingInviteCodeRef.current = cleaned;
+        }
+      }
+    } catch {
+      // Ignore URL parsing issues
+    }
+
     const online = new OnlineClient({
-      onConnectionChange: (conn) => setOnlineConnected(conn),
+      onConnectionChange: (conn) => {
+        setOnlineConnected(conn);
+        if (conn && pendingInviteCodeRef.current) {
+          const code = pendingInviteCodeRef.current;
+          pendingInviteCodeRef.current = null;
+          online.joinRoom(code, engineRef.current ? 'kai' : 'kai', 'Fighter');
+        }
+      },
       onWelcome: ({ name }) => {
         setPlayerName((prev) => (prev === 'Fighter' ? name : prev));
       },
@@ -124,6 +161,7 @@ export default function App() {
         setLobby(state);
         setOnlineSearching(false);
         setOnlineError(null);
+        engineRef.current?.setSetState(state.setFormat, state.p1SetWins, state.p2SetWins);
         // Mirror live lobby fighter & map selections onto the 3D background stage
         if (state.phase !== 'in_match') {
           engineRef.current?.setStage(state.stageId);
@@ -137,6 +175,13 @@ export default function App() {
         setOnlineError(null);
         setSelectedMode('online');
         setOnlineNames({ p1: payload.p1Name, p2: payload.p2Name });
+        if (payload.setFormat) {
+          engineRef.current?.setSetState(
+            payload.setFormat,
+            payload.p1SetWins ?? 0,
+            payload.p2SetWins ?? 0,
+          );
+        }
         engineRef.current?.startOnlineMatch(
           payload.you,
           payload.p1CharId,
@@ -170,8 +215,17 @@ export default function App() {
       onHud: (snapshot) => setHud(snapshot),
       onLocalInput: (input) => online.sendInput(input),
       onStateSync: (snapshot) => online.sendStateSync(snapshot),
+      onMatchEnd: (winner) => {
+        online.reportMatchResult(winner);
+      },
     });
     engineRef.current = engine;
+
+    if (pendingInviteCodeRef.current) {
+      setOnlineOpen(true);
+      engine.setPhase('SELECT');
+      online.connect();
+    }
 
     return () => {
       online.disconnect();
@@ -188,13 +242,19 @@ export default function App() {
         setMoveListOpen(false);
         return;
       }
-      if (!moveListOpen && e.key.toLowerCase() === 'h' && hud.phase === 'FIGHTING') {
-        setDockOpen((prev) => !prev);
+      if (!moveListOpen && hud.phase === 'FIGHTING') {
+        const lower = e.key.toLowerCase();
+        // Avoid H conflict in Local 2P (H is P1 throw shortcut)
+        if (lower === 'h' && hud.mode !== 'local2p') {
+          setDockOpen((prev) => !prev);
+        } else if (lower === 'v') {
+          setHistoryVisible((prev) => !prev);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hud.phase, moveListOpen]);
+  }, [hud.phase, hud.mode, moveListOpen]);
 
   const toggleMute = () => {
     const next = !muted;
@@ -435,6 +495,8 @@ export default function App() {
           }}
           onSelectChar={(charId) => onlineRef.current?.selectChar(charId)}
           onSelectStage={(stageId) => onlineRef.current?.selectStage(stageId)}
+          onSetFormat={(fmt) => onlineRef.current?.setFormat(fmt)}
+          onSwapSides={() => onlineRef.current?.swapSides()}
           onToggleReady={() => {
             if (!lobby) return;
             const myReady = lobby.you === 'p1' ? lobby.p1Ready : lobby.p2Ready;
@@ -453,6 +515,7 @@ export default function App() {
           stageId={hud.stageId}
           difficulty={hud.difficulty}
           mode={selectedMode}
+          gamepadCount={hud.gamepadCount}
           onSelectP1={handleSelectP1}
           onSelectP2={handleSelectP2}
           onSelectStage={handleStage}
@@ -550,6 +613,11 @@ export default function App() {
                     <>
                       <Wifi className="h-3 w-3 text-emerald-300" />
                       {hud.onlinePingMs !== null ? `${hud.onlinePingMs}ms` : 'Live'}
+                      {(hud.p1SetWins > 0 || hud.p2SetWins > 0) && (
+                        <span className="text-amber-300">
+                          · {isGuestOnline ? `${hud.p2SetWins}-${hud.p1SetWins}` : `${hud.p1SetWins}-${hud.p2SetWins}`}
+                        </span>
+                      )}
                     </>
                   ) : (
                     <>
@@ -621,6 +689,20 @@ export default function App() {
                   <div className="pointer-events-auto flex items-center gap-1.5">
                     <button
                       type="button"
+                      onClick={() => setHistoryVisible((prev) => !prev)}
+                      title="Toggle Input History (V)"
+                      aria-label="Toggle Input History"
+                      className={`flex h-7 items-center gap-1 rounded border px-2 text-[11px] font-semibold whitespace-nowrap ${
+                        historyVisible || hud.mode === 'training'
+                          ? 'border-sky-400/70 bg-sky-950/80 text-sky-300'
+                          : 'border-slate-600/60 bg-slate-950/80 text-slate-200 hover:bg-slate-800'
+                      }`}
+                    >
+                      <History className="h-3.5 w-3.5" />
+                      Cmd
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setMoveListOpen(true)}
                       className="flex h-7 items-center gap-1 rounded border border-slate-600/60 bg-slate-950/80 px-2 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
                     >
@@ -682,15 +764,33 @@ export default function App() {
             </div>
           )}
 
-          {/* Throw Tech prompt when being grabbed */}
+          {/* Input History Rail (auto-on in Training Lab, toggleable with V in matches) */}
+          {(hud.mode === 'training' || historyVisible) && hud.phase === 'FIGHTING' && (
+            <div className="pointer-events-none fixed inset-x-4 top-24 z-10 flex items-start justify-between sm:inset-x-6">
+              <InputHistoryRail
+                entries={isGuestOnline ? hud.p2InputHistory : hud.p1InputHistory}
+                label={hud.mode === 'online' ? 'YOU' : 'P1'}
+                align="left"
+              />
+              {hud.mode === 'local2p' && (
+                <InputHistoryRail
+                  entries={hud.p2InputHistory}
+                  label="P2"
+                  align="right"
+                />
+              )}
+            </div>
+          )}
+
+          {/* Throw Break prompt when being grabbed */}
           {hud.throwTechPrompt && (
             <div className="pointer-events-none fixed inset-x-0 top-1/3 z-30 flex justify-center">
               <div className="rounded-lg border border-amber-300 bg-slate-950/92 px-5 py-2 font-display text-2xl font-extrabold tracking-wider text-amber-300 shadow-2xl">
                 {hud.mode === 'local2p'
                   ? hud.throwTechDefender === 'p1'
-                    ? 'P1 BREAK THROW · F+G'
-                    : 'P2 BREAK THROW · J+K'
-                  : 'BREAK THROW · J+K'}
+                    ? `P1 BREAK · ${hud.throwBreakRequired === '1' ? 'F (1)' : hud.throwBreakRequired === '2' ? 'G (2)' : 'F+G (1+2)'}`
+                    : `P2 BREAK · ${hud.throwBreakRequired === '1' ? 'J (1)' : hud.throwBreakRequired === '2' ? 'K (2)' : 'J+K (1+2)'}`
+                  : `BREAK THROW · ${hud.throwBreakRequired === '1' ? 'J (1)' : hud.throwBreakRequired === '2' ? 'K (2)' : 'J+K (1+2)'}`}
               </div>
             </div>
           )}
@@ -903,6 +1003,11 @@ export default function App() {
                     ? `${onlineNames.p1} (${p1Char.name}) ${hud.p1Rounds} – ${hud.p2Rounds} ${onlineNames.p2} (${p2Char.name})`
                     : `${p1Char.name} ${hud.p1Rounds} – ${hud.p2Rounds} ${p2Char.name}`}
                 </p>
+                {(hud.mode === 'online' || hud.mode === 'local2p') && (hud.p1SetWins > 0 || hud.p2SetWins > 0) && (
+                  <p className="mt-1 font-mono text-xs text-slate-300 tabular-nums">
+                    Set Score: {hud.p1SetWins} – {hud.p2SetWins} ({hud.setFormat.toUpperCase()})
+                  </p>
+                )}
                 <div className="mt-6 flex flex-col gap-2.5">
                   {hud.mode === 'online' ? (
                     <>
@@ -921,7 +1026,7 @@ export default function App() {
                           onClick={handleOnlineReturnLobby}
                           className="h-10 rounded-lg border border-slate-700 bg-slate-800 text-xs font-semibold text-slate-100 hover:bg-slate-700"
                         >
-                          Change Fighter
+                          Fighter / Stage
                         </button>
                         <button
                           type="button"
@@ -942,6 +1047,19 @@ export default function App() {
                         <RotateCcw className="h-5 w-5" />
                         Rematch
                       </button>
+                      {hud.mode === 'local2p' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            engineRef.current?.swapSidesLocal();
+                            handleFight('local2p');
+                          }}
+                          className="flex h-10 w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-950/40 text-xs font-semibold text-sky-300 hover:bg-sky-900/50"
+                        >
+                          <ArrowLeftRight className="h-3.5 w-3.5" />
+                          Swap Sides &amp; Rematch
+                        </button>
+                      )}
                       <div className="grid grid-cols-2 gap-2.5">
                         <button
                           type="button"
@@ -972,6 +1090,8 @@ export default function App() {
         onClose={() => setMoveListOpen(false)}
         p1CharId={hud.p1CharId}
         p2CharId={hud.p2CharId}
+        p1Device={hud.p1Device}
+        p2Device={hud.p2Device}
       />
     </div>
   );

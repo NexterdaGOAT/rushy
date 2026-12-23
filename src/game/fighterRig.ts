@@ -18,6 +18,16 @@ export interface FighterRig {
   rightKnee: THREE.Group;
   shadowDisc: THREE.Mesh;
   steelGlowMat: THREE.MeshPhysicalMaterial;
+  bodyMat: THREE.MeshStandardMaterial;
+  accentMat: THREE.MeshStandardMaterial;
+  leftHandTip: THREE.Object3D;
+  leftWristBase: THREE.Object3D;
+  rightHandTip: THREE.Object3D;
+  rightWristBase: THREE.Object3D;
+  leftFootTip: THREE.Object3D;
+  leftAnkleBase: THREE.Object3D;
+  rightFootTip: THREE.Object3D;
+  rightAnkleBase: THREE.Object3D;
   dispose: () => void;
 }
 
@@ -28,6 +38,7 @@ export interface PoseInput {
     | 'walk'
     | 'dash_fwd'
     | 'dash_back'
+    | 'crouch_dash'
     | 'sidestep'
     | 'guard'
     | 'crouch'
@@ -46,6 +57,9 @@ export interface PoseInput {
   heightOffset: number;
   airSpin: number;
   isSteelActive: boolean;
+  isJustFrame?: boolean;
+  rimFlashColor?: string | null;
+  rimFlashIntensity?: number;
 }
 
 function makeRoundedBlock(w: number, h: number, d: number, r = 0.03): THREE.BufferGeometry {
@@ -363,6 +377,13 @@ export function createFighterRig(palette: FighterPalette): FighterRig {
   lFist.castShadow = true;
   leftElbow.add(lFist);
 
+  const leftWristBase = new THREE.Object3D();
+  leftWristBase.position.set(0, -0.14, 0);
+  leftElbow.add(leftWristBase);
+  const leftHandTip = new THREE.Object3D();
+  leftHandTip.position.set(0, -0.36, 0.03);
+  leftElbow.add(leftHandTip);
+
   // Right Arm (Signature STEEL HAND gauntlet)
   const rightShoulder = new THREE.Group();
   rightShoulder.position.set(chestW / 2 + 0.08, 0.42, 0);
@@ -410,6 +431,13 @@ export function createFighterRig(palette: FighterPalette): FighterRig {
   rFist.castShadow = true;
   rightElbow.add(rFist);
 
+  const rightWristBase = new THREE.Object3D();
+  rightWristBase.position.set(0, -0.12, 0);
+  rightElbow.add(rightWristBase);
+  const rightHandTip = new THREE.Object3D();
+  rightHandTip.position.set(0, -0.39, 0.04);
+  rightElbow.add(rightHandTip);
+
   // Legs
   const buildLeg = (xSign: -1 | 1) => {
     const hip = new THREE.Group();
@@ -440,7 +468,14 @@ export function createFighterRig(palette: FighterPalette): FighterRig {
     boot.castShadow = true;
     knee.add(boot);
 
-    return { hip, knee };
+    const ankleBase = new THREE.Object3D();
+    ankleBase.position.set(0, -0.22, 0);
+    knee.add(ankleBase);
+    const footTip = new THREE.Object3D();
+    footTip.position.set(0, -0.44, 0.16);
+    knee.add(footTip);
+
+    return { hip, knee, ankleBase, footTip };
   };
 
   const leftLeg = buildLeg(-1);
@@ -463,6 +498,16 @@ export function createFighterRig(palette: FighterPalette): FighterRig {
     rightKnee: rightLeg.knee,
     shadowDisc,
     steelGlowMat,
+    bodyMat,
+    accentMat,
+    leftHandTip,
+    leftWristBase,
+    rightHandTip,
+    rightWristBase,
+    leftFootTip: leftLeg.footTip,
+    leftAnkleBase: leftLeg.ankleBase,
+    rightFootTip: rightLeg.footTip,
+    rightAnkleBase: rightLeg.ankleBase,
     dispose: () => {
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
@@ -496,7 +541,17 @@ function setPoseDefaults(rig: FighterRig, t: number) {
 
 export function applyFighterPose(rig: FighterRig, p: PoseInput): void {
   setPoseDefaults(rig, p.time);
-  rig.steelGlowMat.emissiveIntensity = p.isSteelActive ? 0.95 : 0.08;
+  rig.steelGlowMat.emissiveIntensity = p.isJustFrame ? 1.85 : p.isSteelActive ? 1.05 : 0.08;
+
+  if (p.rimFlashColor && (p.rimFlashIntensity ?? 0) > 0.01) {
+    rig.bodyMat.emissive.set(p.rimFlashColor);
+    rig.bodyMat.emissiveIntensity = (p.rimFlashIntensity ?? 0) * 0.55;
+    rig.accentMat.emissive.set(p.rimFlashColor);
+    rig.accentMat.emissiveIntensity = (p.rimFlashIntensity ?? 0) * 0.45;
+  } else {
+    rig.bodyMat.emissiveIntensity = 0;
+    rig.accentMat.emissiveIntensity = 0;
+  }
 
   const sScale = Math.max(0.45, 1 - p.heightOffset * 0.22);
   rig.shadowDisc.scale.set(sScale, sScale, 1);
@@ -516,6 +571,16 @@ export function applyFighterPose(rig: FighterRig, p: PoseInput): void {
     rig.leftKnee.rotation.x = 0.72;
     rig.rightHip.rotation.x = 0.42;
     rig.rightKnee.rotation.x = 0.25;
+  } else if (p.state === 'crouch_dash') {
+    rig.hips.position.y = 0.62;
+    rig.torso.rotation.set(0.48, -0.22, 0);
+    rig.head.rotation.set(-0.34, 0.2, 0);
+    rig.leftHip.rotation.set(-0.98, 0.12, -0.1);
+    rig.leftKnee.rotation.set(1.25, 0, 0);
+    rig.rightHip.rotation.set(0.42, -0.12, 0.1);
+    rig.rightKnee.rotation.set(0.75, 0, 0);
+    rig.rightShoulder.rotation.set(-0.42, -0.2, -0.35);
+    rig.rightElbow.rotation.set(-1.15, 0, 0);
   } else if (p.state === 'dash_back') {
     rig.hips.position.y = 0.84;
     rig.torso.rotation.x = -0.22;

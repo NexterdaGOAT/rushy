@@ -55,9 +55,19 @@ const VALID_MOVE_SLOTS = new Set([
   'back_rp',
   'crouch_lk',
   'crouch_rk',
+  'ws_rp',
+  'ws_rk',
+  'ff_rk',
+  'cd_rp',
+  'throw_13',
+  'throw_24',
   'throw_12',
   'special_34',
 ]);
+
+const VALID_SET_FORMATS = new Set(['ft2', 'ft3', 'ft5', 'endless']);
+const VALID_RIM_KINDS = new Set(['none', 'guard', 'parry', 'break', 'counter', 'just']);
+const VALID_BREAK_TYPES = new Set(['1', '2', '1+2']);
 
 const VALID_PHASES = new Set([
   'ROUND_INTRO',
@@ -83,9 +93,11 @@ interface ClientConn {
   lastSyncAt: number;
 }
 
+type SetFormat = 'ft2' | 'ft3' | 'ft5' | 'endless';
+
 interface Room {
   code: string;
-  phase: 'waiting' | 'lobby' | 'in_match';
+  phase: 'waiting' | 'lobby' | 'between_games' | 'in_match';
   p1: ClientConn | null;
   p2: ClientConn | null;
   p1CharId: string;
@@ -95,6 +107,14 @@ interface Room {
   p2Ready: boolean;
   p1Rematch: boolean;
   p2Rematch: boolean;
+  setFormat: SetFormat;
+  p1SetWins: number;
+  p2SetWins: number;
+  gameNumber: number;
+  lastWinnerSlot: Role | null;
+  counterpickBy: Role | null;
+  swappedSides: boolean;
+  matchReported: boolean;
   createdAt: number;
 }
 
@@ -156,6 +176,13 @@ function broadcastLobby(room: Room): void {
     p2Ready: room.p2Ready,
     p1Rematch: room.p1Rematch,
     p2Rematch: room.p2Rematch,
+    setFormat: room.setFormat,
+    p1SetWins: room.p1SetWins,
+    p2SetWins: room.p2SetWins,
+    gameNumber: room.gameNumber,
+    lastWinnerSlot: room.lastWinnerSlot,
+    counterpickBy: room.counterpickBy,
+    swappedSides: room.swappedSides,
   };
   if (room.p1) safeSend(room.p1.ws, { ...base, you: 'p1' });
   if (room.p2) safeSend(room.p2.ws, { ...base, you: 'p2' });
@@ -194,6 +221,12 @@ function leaveCurrentRoom(client: ClientConn, notifyOpponent = true): void {
   room.p2Ready = false;
   room.p1Rematch = false;
   room.p2Rematch = false;
+  room.p1SetWins = 0;
+  room.p2SetWins = 0;
+  room.gameNumber = 1;
+  room.lastWinnerSlot = null;
+  room.counterpickBy = null;
+  room.matchReported = false;
 
   if (notifyOpponent) {
     safeSend(other.ws, {
@@ -219,6 +252,14 @@ function createRoomWithHost(host: ClientConn): Room {
     p2Ready: false,
     p1Rematch: false,
     p2Rematch: false,
+    setFormat: 'ft3',
+    p1SetWins: 0,
+    p2SetWins: 0,
+    gameNumber: 1,
+    lastWinnerSlot: null,
+    counterpickBy: null,
+    swappedSides: false,
+    matchReported: false,
     createdAt: Date.now(),
   };
   rooms.set(code, room);
@@ -234,6 +275,7 @@ function startRoomMatch(room: Room): void {
   room.p2Ready = false;
   room.p1Rematch = false;
   room.p2Rematch = false;
+  room.matchReported = false;
   const payload = {
     type: 'match_start',
     roomCode: room.code,
@@ -242,6 +284,10 @@ function startRoomMatch(room: Room): void {
     stageId: room.stageId,
     p1Name: room.p1.name,
     p2Name: room.p2.name,
+    setFormat: room.setFormat,
+    p1SetWins: room.p1SetWins,
+    p2SetWins: room.p2SetWins,
+    gameNumber: room.gameNumber,
   };
   safeSend(room.p1.ws, { ...payload, you: 'p1' });
   safeSend(room.p2.ws, { ...payload, you: 'p2' });
@@ -272,12 +318,17 @@ function sanitizeFighterSnapshot(raw: unknown): Record<string, unknown> | null {
         fr.outcome === 'EVADE' ||
         fr.outcome === 'DUCK' ||
         fr.outcome === 'THROW' ||
-        fr.outcome === 'TECH'
+        fr.outcome === 'TECH' ||
+        fr.outcome === 'LOW PARRY' ||
+        fr.outcome === 'JUST'
           ? fr.outcome
           : 'HIT',
       damage: clampNum(fr.damage, 0, 250, 0),
+      isUnsafe: Boolean(fr.isUnsafe),
     };
   }
+  const rimFlashKind =
+    typeof s.rimFlashKind === 'string' && VALID_RIM_KINDS.has(s.rimFlashKind) ? s.rimFlashKind : 'none';
   return {
     x: clampNum(s.x, -10, 10, 0),
     y: clampNum(s.y, 0, 8, 0),
@@ -293,9 +344,11 @@ function sanitizeFighterSnapshot(raw: unknown): Record<string, unknown> | null {
     juggleHits: clampNum(s.juggleHits, 0, 30, 0),
     moveSlot,
     moveFrame: clampNum(s.moveFrame, 0, 200, 0),
+    moveJustFrame: Boolean(s.moveJustFrame),
     hitstunFrames: clampNum(s.hitstunFrames, 0, 120, 0),
     blockstunFrames: clampNum(s.blockstunFrames, 0, 120, 0),
     dashFrames: clampNum(s.dashFrames, 0, 60, 0),
+    crouchDashFrames: clampNum(s.crouchDashFrames, 0, 60, 0),
     sidestepFrames: clampNum(s.sidestepFrames, 0, 60, 0),
     sidestepSign: s.sidestepSign === -1 ? -1 : 1,
     moveAxisX: clampNum(s.moveAxisX, -1, 1, 0),
@@ -304,6 +357,8 @@ function sanitizeFighterSnapshot(raw: unknown): Record<string, unknown> | null {
     comboCount: clampNum(s.comboCount, 0, 99, 0),
     comboDamage: clampNum(s.comboDamage, 0, 500, 0),
     lastFrameReadout,
+    rimFlashKind,
+    rimFlashFrames: clampNum(s.rimFlashFrames, 0, 60, 0),
   };
 }
 
@@ -431,12 +486,56 @@ function handleMessage(client: ClientConn, rawData: WebSocket.RawData): void {
     return;
   }
 
+  if (type === 'set_format') {
+    const fmt = typeof msg.format === 'string' && VALID_SET_FORMATS.has(msg.format) ? (msg.format as SetFormat) : null;
+    if (!fmt) return;
+    room.setFormat = fmt;
+    room.p1SetWins = 0;
+    room.p2SetWins = 0;
+    room.gameNumber = 1;
+    room.lastWinnerSlot = null;
+    room.counterpickBy = null;
+    broadcastLobby(room);
+    return;
+  }
+
+  if (type === 'swap_sides') {
+    if (!room.p1 || !room.p2 || room.phase === 'in_match') return;
+    const oldP1 = room.p1;
+    const oldP2 = room.p2;
+    room.p1 = oldP2;
+    room.p2 = oldP1;
+    room.p1.role = 'p1';
+    room.p2.role = 'p2';
+    const tmpChar = room.p1CharId;
+    room.p1CharId = room.p2CharId;
+    room.p2CharId = tmpChar;
+    const tmpWins = room.p1SetWins;
+    room.p1SetWins = room.p2SetWins;
+    room.p2SetWins = tmpWins;
+    if (room.lastWinnerSlot === 'p1') room.lastWinnerSlot = 'p2';
+    else if (room.lastWinnerSlot === 'p2') room.lastWinnerSlot = 'p1';
+    if (room.counterpickBy === 'p1') room.counterpickBy = 'p2';
+    else if (room.counterpickBy === 'p2') room.counterpickBy = 'p1';
+    room.swappedSides = !room.swappedSides;
+    room.p1Ready = false;
+    room.p2Ready = false;
+    broadcastLobby(room);
+    return;
+  }
+
   if (type === 'set_ready') {
     const ready = Boolean(msg.ready);
     if (client.role === 'p1') room.p1Ready = ready;
     else room.p2Ready = ready;
 
-    if (room.p1 && room.p2 && room.p1Ready && room.p2Ready && room.phase === 'lobby') {
+    if (
+      room.p1 &&
+      room.p2 &&
+      room.p1Ready &&
+      room.p2Ready &&
+      (room.phase === 'lobby' || room.phase === 'between_games')
+    ) {
       startRoomMatch(room);
     } else {
       broadcastLobby(room);
@@ -444,10 +543,40 @@ function handleMessage(client: ClientConn, rawData: WebSocket.RawData): void {
     return;
   }
 
+  if (type === 'match_result' && client.role === 'p1' && room.phase === 'in_match' && !room.matchReported) {
+    const winner = msg.winner === 'p1' || msg.winner === 'p2' ? msg.winner : null;
+    if (!winner) return;
+    room.matchReported = true;
+    const targetWins =
+      room.setFormat === 'ft2' ? 2 : room.setFormat === 'ft3' ? 3 : room.setFormat === 'ft5' ? 5 : 999;
+    const setAlreadyDone = room.p1SetWins >= targetWins || room.p2SetWins >= targetWins;
+    if (setAlreadyDone) {
+      room.p1SetWins = 0;
+      room.p2SetWins = 0;
+      room.gameNumber = 1;
+    }
+    if (winner === 'p1') room.p1SetWins++;
+    else room.p2SetWins++;
+    room.gameNumber++;
+    room.lastWinnerSlot = winner;
+    room.counterpickBy = winner === 'p1' ? 'p2' : 'p1';
+    broadcastLobby(room);
+    return;
+  }
+
   if (type === 'rematch_vote') {
     if (client.role === 'p1') room.p1Rematch = true;
     else room.p2Rematch = true;
     if (room.p1 && room.p2 && room.p1Rematch && room.p2Rematch) {
+      const targetWins =
+        room.setFormat === 'ft2' ? 2 : room.setFormat === 'ft3' ? 3 : room.setFormat === 'ft5' ? 5 : 999;
+      if (room.p1SetWins >= targetWins || room.p2SetWins >= targetWins) {
+        room.p1SetWins = 0;
+        room.p2SetWins = 0;
+        room.gameNumber = 1;
+        room.lastWinnerSlot = null;
+        room.counterpickBy = null;
+      }
       startRoomMatch(room);
     } else {
       broadcastLobby(room);
@@ -456,7 +585,8 @@ function handleMessage(client: ClientConn, rawData: WebSocket.RawData): void {
   }
 
   if (type === 'return_to_lobby') {
-    room.phase = room.p1 && room.p2 ? 'lobby' : 'waiting';
+    const hasSetProgress = room.gameNumber > 1 || room.p1SetWins > 0 || room.p2SetWins > 0;
+    room.phase = room.p1 && room.p2 ? (hasSetProgress ? 'between_games' : 'lobby') : 'waiting';
     room.p1Ready = false;
     room.p2Ready = false;
     room.p1Rematch = false;
@@ -474,6 +604,10 @@ function handleMessage(client: ClientConn, rawData: WebSocket.RawData): void {
 
     const moveSlot =
       typeof msg.moveSlot === 'string' && VALID_MOVE_SLOTS.has(msg.moveSlot) ? msg.moveSlot : null;
+    const throwBreakBtn =
+      msg.throwBreakBtn === '1' || msg.throwBreakBtn === '2' || msg.throwBreakBtn === '1+2' || msg.throwBreakBtn === 'any'
+        ? msg.throwBreakBtn
+        : undefined;
     safeSend(target.ws, {
       type: 'remote_input',
       from: client.role,
@@ -484,8 +618,11 @@ function handleMessage(client: ClientConn, rawData: WebSocket.RawData): void {
       holdingCrouch: Boolean(msg.holdingCrouch),
       wantDashBack: Boolean(msg.wantDashBack),
       wantDashFwd: Boolean(msg.wantDashFwd),
+      wantCrouchDash: Boolean(msg.wantCrouchDash),
       moveSlot,
+      isJustFrame: Boolean(msg.isJustFrame),
       throwBreak: Boolean(msg.throwBreak),
+      throwBreakBtn,
     });
     return;
   }
@@ -533,6 +670,10 @@ function handleMessage(client: ClientConn, rawData: WebSocket.RawData): void {
         msg.pendingThrowDefender === 'p1' || msg.pendingThrowDefender === 'p2'
           ? msg.pendingThrowDefender
           : null,
+      pendingThrowBreak:
+        typeof msg.pendingThrowBreak === 'string' && VALID_BREAK_TYPES.has(msg.pendingThrowBreak)
+          ? msg.pendingThrowBreak
+          : '1+2',
       p1: p1Snap,
       p2: p2Snap,
       fx,

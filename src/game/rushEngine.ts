@@ -6,19 +6,34 @@ import { ARENA_RADIUS, FIXED_DT, STAGES } from './moves';
 import { getCharacterById } from './roster';
 import { combatSound } from './sound';
 import {
+  BTN_1,
+  BTN_2,
+  BTN_3,
+  BTN_4,
+  composeNumpadDir,
+  FighterInputBuffer,
+  GamepadRead,
+  readGamepads,
+} from './inputEngine';
+import { LimbTrailPool } from './ribbonTrail';
+import {
   AiDifficulty,
   CharacterProfile,
   FrameReadout,
   GameMode,
   GamePhase,
   HudState,
+  InputDevice,
   MoveDefinition,
   MoveSlot,
   OnlineFighterSnapshot,
   OnlineInputState,
   OnlineMatchSnapshot,
   OnlineRole,
+  RimFlashKind,
+  SetFormat,
   StageId,
+  ThrowBreakType,
   TrainingDummy,
 } from './types';
 
@@ -42,15 +57,20 @@ interface FighterState {
   moveEvaded: boolean;
   moveDucked: boolean;
   moveWhiffed: boolean;
+  moveJustFrame: boolean;
   bufferedSlot: MoveSlot | null;
   bufferTimer: number;
 
   hitstunFrames: number;
   blockstunFrames: number;
   dashFrames: number;
+  crouchDashFrames: number;
   dashDir: THREE.Vector3;
   sidestepFrames: number;
   sidestepSign: 1 | -1;
+
+  rimFlashKind: RimFlashKind;
+  rimFlashFrames: number;
 
   moveAxisX: number;
   moveAxisZ: number;
@@ -59,6 +79,7 @@ interface FighterState {
   holdingCrouch: boolean;
   wantDashBack: boolean;
   wantDashFwd: boolean;
+  wantCrouchDash: boolean;
 
   comboCount: number;
   comboDamage: number;
@@ -70,6 +91,7 @@ interface PendingThrow {
   attackerId: 'p1' | 'p2';
   defenderId: 'p1' | 'p2';
   move: MoveDefinition;
+  breakType: ThrowBreakType;
   framesLeft: number;
 }
 
@@ -84,6 +106,7 @@ interface RushEngineCallbacks {
   onHud: (hud: HudState) => void;
   onLocalInput?: (input: OnlineInputState) => void;
   onStateSync?: (snapshot: OnlineMatchSnapshot) => void;
+  onMatchEnd?: (winner: 'p1' | 'p2') => void;
 }
 
 // Pre-allocated math helpers
@@ -124,6 +147,8 @@ export class Rush3DEngine {
 
   private p1: FighterState;
   private p2: FighterState;
+  private p1Trails: LimbTrailPool;
+  private p2Trails: LimbTrailPool;
   private fxPool: HitFx[] = [];
   private fxGeoRing: THREE.TorusGeometry;
   private fxGeoSpark: THREE.BoxGeometry;
@@ -137,6 +162,10 @@ export class Rush3DEngine {
   private roundNumber = 1;
   private p1Rounds = 0;
   private p2Rounds = 0;
+  private setFormat: SetFormat = 'ft3';
+  private p1SetWins = 0;
+  private p2SetWins = 0;
+  private matchEndReported = false;
   private timerFrames = 60 * 60;
   private phaseTimerFrames = 0;
   private bannerText = '';
@@ -153,6 +182,10 @@ export class Rush3DEngine {
 
   private hitstopFrames = 0;
   private screenShake = 0;
+  private timeScale = 1.0;
+  private slowMoTimer = 0;
+  private camZoomPunch = 0;
+  private camFovPunch = 0;
   private simTime = 0;
   private accumulator = 0;
   private lastRafTime = 0;
@@ -178,6 +211,8 @@ export class Rush3DEngine {
   };
   private pendingRemoteDashBack = false;
   private pendingRemoteDashFwd = false;
+  private pendingRemoteCrouchDash = false;
+  private pendingRemoteJustFrame = false;
   private pendingFxSync: OnlineMatchSnapshot['fx'] = null;
   private stateSyncTimer = 0;
   private inputSendTimer = 0;
@@ -185,26 +220,36 @@ export class Rush3DEngine {
   private remoteTargetP1 = new THREE.Vector3(-1.65, 0, 0);
   private remoteTargetP2 = new THREE.Vector3(1.65, 0, 0);
 
-  // Input + Chord Detection for Throws & Specials
+  // Input + Motion Buffers + Gamepads
+  private p1Buffer = new FighterInputBuffer();
+  private p2Buffer = new FighterInputBuffer();
+  private gamepadCount = 0;
+  private lastPad1: GamepadRead | null = null;
+  private lastPad2: GamepadRead | null = null;
+  private p1Device: InputDevice = 'keyboard';
+  private p2Device: InputDevice = 'keyboard';
+  private p1PadBtnMask = 0;
+  private p2PadBtnMask = 0;
+  private p1KbdBtnMask = 0;
+  private p2KbdBtnMask = 0;
+
   private keys = new Set<string>();
   private heldCodes = new Set<string>();
   private touchMoveBack = false;
   private touchMoveFwd = false;
   private touchCrouch = false;
   private touchStepSide: -1 | 0 | 1 = 0;
-  private lastTapDir: 'left' | 'right' | null = null;
-  private lastTapTime = 0;
   private queuedDashBack = false;
   private queuedDashFwd = false;
+  private queuedCrouchDash = false;
   private recentButtonTimes = new Map<'lp' | 'rp' | 'lk' | 'rk', number>();
   private chordTimer: number | null = null;
   private pendingSingleBtn: 'lp' | 'rp' | 'lk' | 'rk' | null = null;
 
   // Independent P2 input state for Local 2P mode
-  private p2LastTapDir: 'left' | 'right' | null = null;
-  private p2LastTapTime = 0;
   private p2QueuedDashBack = false;
   private p2QueuedDashFwd = false;
+  private p2QueuedCrouchDash = false;
   private p2RecentButtonTimes = new Map<'lp' | 'rp' | 'lk' | 'rk', number>();
   private p2ChordTimer: number | null = null;
   private p2PendingSingleBtn: 'lp' | 'rp' | 'lk' | 'rk' | null = null;
@@ -293,6 +338,8 @@ export class Rush3DEngine {
 
     this.p1 = this.createFighterState('p1', p1Char, -1.65, p1Rig);
     this.p2 = this.createFighterState('p2', p2Char, 1.65, p2Rig);
+    this.p1Trails = new LimbTrailPool(this.scene);
+    this.p2Trails = new LimbTrailPool(this.scene);
 
     this.fxGeoRing = new THREE.TorusGeometry(0.28, 0.032, 6, 20);
     this.fxGeoSpark = new THREE.BoxGeometry(0.055, 0.055, 0.24);
@@ -348,14 +395,18 @@ export class Rush3DEngine {
       moveEvaded: false,
       moveDucked: false,
       moveWhiffed: false,
+      moveJustFrame: false,
       bufferedSlot: null,
       bufferTimer: 0,
       hitstunFrames: 0,
       blockstunFrames: 0,
       dashFrames: 0,
+      crouchDashFrames: 0,
       dashDir: new THREE.Vector3(),
       sidestepFrames: 0,
       sidestepSign: 1,
+      rimFlashKind: 'none',
+      rimFlashFrames: 0,
       moveAxisX: 0,
       moveAxisZ: 0,
       holdingBack: false,
@@ -363,6 +414,7 @@ export class Rush3DEngine {
       holdingCrouch: false,
       wantDashBack: false,
       wantDashFwd: false,
+      wantCrouchDash: false,
       comboCount: 0,
       comboDamage: 0,
       lastFrameReadout: null,
@@ -424,6 +476,14 @@ export class Rush3DEngine {
     this.calloutSide = null;
     this.hitstopFrames = 0;
     this.screenShake = 0;
+    this.timeScale = 1.0;
+    this.slowMoTimer = 0;
+    this.camZoomPunch = 0;
+    this.camFovPunch = 0;
+    this.p1Buffer.reset();
+    this.p2Buffer.reset();
+    this.p1Trails.clear();
+    this.p2Trails.clear();
   }
 
   private resetFighterCombatState(f: FighterState): void {
@@ -439,14 +499,34 @@ export class Rush3DEngine {
     f.moveEvaded = false;
     f.moveDucked = false;
     f.moveWhiffed = false;
+    f.moveJustFrame = false;
     f.bufferedSlot = null;
     f.bufferTimer = 0;
     f.hitstunFrames = 0;
     f.blockstunFrames = 0;
     f.dashFrames = 0;
+    f.crouchDashFrames = 0;
     f.sidestepFrames = 0;
+    f.rimFlashKind = 'none';
+    f.rimFlashFrames = 0;
     f.comboCount = 0;
     f.comboDamage = 0;
+  }
+
+  public setSetState(format: SetFormat, p1Wins: number, p2Wins: number): void {
+    this.setFormat = format;
+    this.p1SetWins = p1Wins;
+    this.p2SetWins = p2Wins;
+    this.emitHud();
+  }
+
+  public swapSidesLocal(): void {
+    const tmpP1 = this.p1.character.id;
+    const tmpP2 = this.p2.character.id;
+    const tmpW = this.p1SetWins;
+    this.p1SetWins = this.p2SetWins;
+    this.p2SetWins = tmpW;
+    this.setCharacters(tmpP2, tmpP1);
   }
 
   public setStage(stageId: StageId): void {
@@ -485,6 +565,7 @@ export class Rush3DEngine {
     this.roundNumber = 1;
     this.p1Rounds = 0;
     this.p2Rounds = 0;
+    this.matchEndReported = false;
     this.winner = null;
     this.resetPositions();
     this.timerFrames = 60 * 60;
@@ -527,6 +608,8 @@ export class Rush3DEngine {
     };
     this.pendingRemoteDashBack = false;
     this.pendingRemoteDashFwd = false;
+    this.pendingRemoteCrouchDash = false;
+    this.pendingRemoteJustFrame = false;
     this.lastInputSig = '';
     this.stateSyncTimer = 0;
     this.inputSendTimer = 0;
@@ -553,12 +636,14 @@ export class Rush3DEngine {
     this.remoteInput = input;
     if (input.wantDashBack) this.pendingRemoteDashBack = true;
     if (input.wantDashFwd) this.pendingRemoteDashFwd = true;
+    if (input.wantCrouchDash) this.pendingRemoteCrouchDash = true;
+    if (input.isJustFrame) this.pendingRemoteJustFrame = true;
     if (input.throwBreak && this.pendingThrow && this.pendingThrow.defenderId === 'p2') {
-      this.breakThrow();
+      this.attemptBreakThrow('p2', input.throwBreakBtn ?? 'any');
       return;
     }
     if (input.moveSlot && this.phase === 'FIGHTING') {
-      this.queueSlot(this.p2, input.moveSlot);
+      this.queueSlot(this.p2, input.moveSlot, Boolean(input.isJustFrame));
     }
   }
 
@@ -588,6 +673,7 @@ export class Rush3DEngine {
         attackerId: snap.pendingThrowDefender === 'p1' ? 'p2' : 'p1',
         defenderId: snap.pendingThrowDefender,
         move: this.p1.character.moves.throw_12,
+        breakType: snap.pendingThrowBreak ?? '1+2',
         framesLeft: 10,
       };
     } else {
@@ -612,9 +698,11 @@ export class Rush3DEngine {
       f.juggleHits = s.juggleHits;
       f.move = s.moveSlot ? f.character.moves[s.moveSlot] : null;
       f.moveFrame = s.moveFrame;
+      f.moveJustFrame = Boolean(s.moveJustFrame);
       f.hitstunFrames = s.hitstunFrames;
       f.blockstunFrames = s.blockstunFrames;
       f.dashFrames = s.dashFrames;
+      f.crouchDashFrames = s.crouchDashFrames ?? 0;
       f.sidestepFrames = s.sidestepFrames;
       f.sidestepSign = s.sidestepSign;
       f.moveAxisX = s.moveAxisX;
@@ -623,6 +711,8 @@ export class Rush3DEngine {
       f.comboCount = s.comboCount;
       f.comboDamage = s.comboDamage;
       f.lastFrameReadout = s.lastFrameReadout;
+      f.rimFlashKind = s.rimFlashKind ?? 'none';
+      f.rimFlashFrames = s.rimFlashFrames ?? 0;
     };
 
     applyFighter(this.p1, snap.p1, this.remoteTargetP1);
@@ -632,6 +722,7 @@ export class Rush3DEngine {
       const origin = _tmp.set(snap.fx.x, snap.fx.y, snap.fx.z);
       this.spawnHitFx(origin, snap.fx.color, snap.fx.count, false);
       combatSound.playHit(snap.fx.count >= 16, snap.fx.color === '#fbbf24', snap.fx.color === '#38bdf8');
+      if (snap.fx.color === '#fde047') combatSound.playElectric();
     }
 
     if (prevPhase !== snap.phase) {
@@ -670,17 +761,16 @@ export class Rush3DEngine {
     combatSound.unlock();
 
     if (this.mode === 'online' && this.onlineRole === 'p2') {
-      if (slot === 'throw_12' && this.pendingThrow && this.pendingThrow.defenderId === 'p2') {
-        this.sendGuestAction({ throwBreak: true });
+      if ((slot === 'throw_12' || slot === 'throw_13' || slot === 'throw_24') && this.pendingThrow && this.pendingThrow.defenderId === 'p2') {
+        this.sendGuestAction({ throwBreak: true, throwBreakBtn: 'any' });
       } else {
         this.sendGuestAction({ moveSlot: slot });
       }
       return;
     }
 
-    // Check throw tech if P1 is currently being grabbed!
-    if (slot === 'throw_12' && this.pendingThrow && this.pendingThrow.defenderId === 'p1') {
-      this.breakThrow();
+    if ((slot === 'throw_12' || slot === 'throw_13' || slot === 'throw_24') && this.pendingThrow && this.pendingThrow.defenderId === 'p1') {
+      this.attemptBreakThrow('p1', 'any');
       return;
     }
 
@@ -720,9 +810,13 @@ export class Rush3DEngine {
     }
   }
 
-  private resolveDirectionalSlot(btn: 'lp' | 'rp' | 'lk' | 'rk', side?: 'p1' | 'p2'): MoveSlot {
+  private resolveDirectionalSlot(
+    btn: 'lp' | 'rp' | 'lk' | 'rk',
+    side?: 'p1' | 'p2',
+  ): { slot: MoveSlot; isJustFrame: boolean } {
     const targetSide = side ?? (this.onlineRole === 'p2' ? 'p2' : 'p1');
     const f = targetSide === 'p2' ? this.p2 : this.p1;
+    const buf = targetSide === 'p2' ? this.p2Buffer : this.p1Buffer;
     const isLocalP2 = this.mode === 'local2p' && targetSide === 'p2';
     const isLocalP1In2P = this.mode === 'local2p' && targetSide === 'p1';
 
@@ -731,48 +825,85 @@ export class Rush3DEngine {
     let crouch = false;
 
     if (isLocalP2) {
-      // P2 stands on the right facing left: ArrowLeft = forward, ArrowRight = back/block
-      fwd = this.keys.has('arrowleft');
-      back = this.keys.has('arrowright');
-      crouch = this.heldCodes.has('ShiftRight') || this.keys.has('/') || this.heldCodes.has('Numpad0');
+      fwd = this.keys.has('arrowleft') || Boolean(this.lastPad2?.left);
+      back = this.keys.has('arrowright') || Boolean(this.lastPad2?.right);
+      crouch =
+        this.heldCodes.has('ShiftRight') ||
+        this.keys.has('/') ||
+        this.heldCodes.has('Numpad0') ||
+        Boolean(this.lastPad2?.down);
     } else if (isLocalP1In2P) {
-      back = this.keys.has('a') || this.touchMoveBack;
-      fwd = this.keys.has('d') || this.touchMoveFwd;
-      crouch = this.keys.has(' ') || this.heldCodes.has('ShiftLeft') || this.touchCrouch;
+      back = this.keys.has('a') || this.touchMoveBack || Boolean(this.lastPad1?.left);
+      fwd = this.keys.has('d') || this.touchMoveFwd || Boolean(this.lastPad1?.right);
+      crouch = this.keys.has(' ') || this.heldCodes.has('ShiftLeft') || this.touchCrouch || Boolean(this.lastPad1?.down);
     } else {
-      back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack;
-      fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd;
-      crouch = this.keys.has(' ') || this.touchCrouch;
+      back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack || Boolean(this.lastPad1?.left);
+      fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd || Boolean(this.lastPad1?.right);
+      crouch = this.keys.has(' ') || this.touchCrouch || Boolean(this.lastPad1?.down);
     }
 
     // Chain checks first (1->1, 1->2, 2->1, 3->4)
     if (f.move) {
-      if (f.move.slot === 'lp' && btn === 'lp') return 'lp_chain';
-      if (f.move.slot === 'lp' && btn === 'rp') return 'lp_rp';
-      if (f.move.slot === 'rp' && btn === 'lp') return 'rp_chain';
-      if (f.move.slot === 'lk' && btn === 'rk') return 'lk_chain';
+      if (f.move.slot === 'lp' && btn === 'lp') return { slot: 'lp_chain', isJustFrame: false };
+      if (f.move.slot === 'lp' && btn === 'rp') return { slot: 'lp_rp', isJustFrame: false };
+      if (f.move.slot === 'rp' && btn === 'lp') return { slot: 'rp_chain', isJustFrame: false };
+      if (f.move.slot === 'lk' && btn === 'rk') return { slot: 'lk_chain', isJustFrame: false };
+    }
+
+    // Crouch-Dash (f,n,d,df+2) -> Electric Steel Hand launcher!
+    if ((f.crouchDashFrames > 0 || this.queuedCrouchDash) && btn === 'rp') {
+      const isJust = buf.isJustFrame();
+      if (isJust) buf.annotateLatest('EWGF!');
+      return { slot: 'cd_rp', isJustFrame: isJust };
+    }
+
+    // Dash Drive (f,f+4)
+    if (f.dashFrames > 0 && f.holdingFwd && btn === 'rk') {
+      return { slot: 'ff_rk', isJustFrame: false };
+    }
+
+    // While Standing (WS+2 Launcher / WS+4 Mid Punish) upon releasing crouch!
+    if (!crouch && buf.isWhileStanding()) {
+      if (btn === 'rp') {
+        buf.consumeWhileStanding();
+        buf.annotateLatest('WS+2');
+        return { slot: 'ws_rp', isJustFrame: false };
+      }
+      if (btn === 'rk') {
+        buf.consumeWhileStanding();
+        buf.annotateLatest('WS+4');
+        return { slot: 'ws_rk', isJustFrame: false };
+      }
     }
 
     if (crouch) {
-      if (btn === 'lk') return 'crouch_lk';
-      if (btn === 'rk') return 'crouch_rk';
-      if (btn === 'rp') return 'crouch_lk';
-      return 'lp';
+      if (btn === 'lk') return { slot: 'crouch_lk', isJustFrame: false };
+      if (btn === 'rk') return { slot: 'crouch_rk', isJustFrame: false };
+      if (btn === 'rp') return { slot: 'crouch_lk', isJustFrame: false };
+      return { slot: 'lp', isJustFrame: false };
     }
 
-    if (fwd && !back && btn === 'rp') return 'fwd_rp';
-    if (back && !fwd && btn === 'rp') return 'back_rp';
+    if (fwd && !back && btn === 'rp') return { slot: 'fwd_rp', isJustFrame: false };
+    if (back && !fwd && btn === 'rp') return { slot: 'back_rp', isJustFrame: false };
 
-    return btn;
+    return { slot: btn, isJustFrame: false };
   }
 
-  private sendGuestAction(extra: { moveSlot?: MoveSlot; throwBreak?: boolean; wantDashBack?: boolean; wantDashFwd?: boolean }): void {
+  private sendGuestAction(extra: {
+    moveSlot?: MoveSlot;
+    isJustFrame?: boolean;
+    throwBreak?: boolean;
+    throwBreakBtn?: ThrowBreakType | 'any';
+    wantDashBack?: boolean;
+    wantDashFwd?: boolean;
+    wantCrouchDash?: boolean;
+  }): void {
     if (!this.callbacks.onLocalInput) return;
-    const back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack;
-    const fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd;
-    const stepUp = this.keys.has('w') || this.keys.has('arrowup') || this.touchStepSide === -1;
+    const back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack || Boolean(this.lastPad1?.left);
+    const fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd || Boolean(this.lastPad1?.right);
+    const stepUp = this.keys.has('w') || this.keys.has('arrowup') || this.touchStepSide === -1 || Boolean(this.lastPad1?.up);
     const stepDown = this.keys.has('s') || this.keys.has('arrowdown') || this.touchStepSide === 1;
-    const crouch = this.keys.has(' ') || this.touchCrouch;
+    const crouch = this.keys.has(' ') || this.touchCrouch || Boolean(this.lastPad1?.down);
 
     this.callbacks.onLocalInput({
       moveAxisX: (fwd ? 1 : 0) - (back ? 1 : 0),
@@ -782,9 +913,29 @@ export class Rush3DEngine {
       holdingCrouch: crouch,
       wantDashBack: extra.wantDashBack,
       wantDashFwd: extra.wantDashFwd,
+      wantCrouchDash: extra.wantCrouchDash,
       moveSlot: extra.moveSlot ?? null,
+      isJustFrame: extra.isJustFrame ?? false,
       throwBreak: extra.throwBreak ?? false,
+      throwBreakBtn: extra.throwBreakBtn,
     });
+  }
+
+  private triggerChordThrow(side: 'p1' | 'p2', slot: 'throw_12' | 'throw_13' | 'throw_24', breakType: ThrowBreakType): void {
+    const defenderTarget = this.mode === 'local2p' ? side : this.onlineRole ?? 'p1';
+    if (this.pendingThrow && this.pendingThrow.defenderId === defenderTarget) {
+      if (this.mode === 'online' && this.onlineRole === 'p2') {
+        this.sendGuestAction({ throwBreak: true, throwBreakBtn: breakType });
+      } else {
+        this.attemptBreakThrow(defenderTarget, breakType);
+      }
+      return;
+    }
+    if (this.mode === 'online' && this.onlineRole === 'p2') {
+      this.sendGuestAction({ moveSlot: slot });
+    } else {
+      this.queueSlot(side === 'p2' ? this.p2 : this.p1, slot);
+    }
   }
 
   private handleAttackButtonDown(btn: 'lp' | 'rp' | 'lk' | 'rk', side: 'p1' | 'p2' = 'p1'): void {
@@ -793,34 +944,64 @@ export class Rush3DEngine {
     const times = isP2Local ? this.p2RecentButtonTimes : this.recentButtonTimes;
     times.set(btn, now);
 
-    // Check simultaneous 1+2 chord (Throw / Throw Break)
     const lpTime = times.get('lp') ?? 0;
     const rpTime = times.get('rp') ?? 0;
+    const lkTime = times.get('lk') ?? 0;
+    const rkTime = times.get('rk') ?? 0;
+
+    // If defending a throw, pressing single 1 or 2 breaks matching throw immediately!
+    const defenderTarget = this.mode === 'local2p' ? side : this.onlineRole ?? 'p1';
+    if (this.pendingThrow && this.pendingThrow.defenderId === defenderTarget) {
+      if ((btn === 'lp' || btn === 'rp') && Math.abs(lpTime - rpTime) <= CHORD_WINDOW_MS) {
+        this.clearPendingChord(isP2Local ? 'p2' : 'p1');
+        times.delete('lp');
+        times.delete('rp');
+        if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ throwBreak: true, throwBreakBtn: '1+2' });
+        else this.attemptBreakThrow(defenderTarget, '1+2');
+        return;
+      }
+      if (btn === 'lp' && this.pendingThrow.breakType === '1') {
+        this.clearPendingChord(isP2Local ? 'p2' : 'p1');
+        if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ throwBreak: true, throwBreakBtn: '1' });
+        else this.attemptBreakThrow(defenderTarget, '1');
+        return;
+      }
+      if (btn === 'rp' && this.pendingThrow.breakType === '2') {
+        this.clearPendingChord(isP2Local ? 'p2' : 'p1');
+        if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ throwBreak: true, throwBreakBtn: '2' });
+        else this.attemptBreakThrow(defenderTarget, '2');
+        return;
+      }
+    }
+
+    // Check simultaneous 1+2 chord (Command Throw / Throw Break 1+2)
     if ((btn === 'lp' || btn === 'rp') && Math.abs(lpTime - rpTime) <= CHORD_WINDOW_MS) {
       this.clearPendingChord(isP2Local ? 'p2' : 'p1');
       times.delete('lp');
       times.delete('rp');
+      this.triggerChordThrow(isP2Local ? 'p2' : 'p1', 'throw_12', '1+2');
+      return;
+    }
 
-      const defenderTarget = this.mode === 'local2p' ? side : this.onlineRole ?? 'p1';
-      if (this.pendingThrow && this.pendingThrow.defenderId === defenderTarget) {
-        if (this.mode === 'online' && this.onlineRole === 'p2') {
-          this.sendGuestAction({ throwBreak: true });
-        } else {
-          this.breakThrow();
-        }
-      } else {
-        if (this.mode === 'online' && this.onlineRole === 'p2') {
-          this.sendGuestAction({ moveSlot: 'throw_12' });
-        } else {
-          this.queueSlot(isP2Local ? this.p2 : this.p1, 'throw_12');
-        }
-      }
+    // Check simultaneous 1+3 chord (Left Throw)
+    if ((btn === 'lp' || btn === 'lk') && Math.abs(lpTime - lkTime) <= CHORD_WINDOW_MS) {
+      this.clearPendingChord(isP2Local ? 'p2' : 'p1');
+      times.delete('lp');
+      times.delete('lk');
+      this.triggerChordThrow(isP2Local ? 'p2' : 'p1', 'throw_13', '1');
+      return;
+    }
+
+    // Check simultaneous 2+4 chord (Right Throw)
+    if ((btn === 'rp' || btn === 'rk') && Math.abs(rpTime - rkTime) <= CHORD_WINDOW_MS) {
+      this.clearPendingChord(isP2Local ? 'p2' : 'p1');
+      times.delete('rp');
+      times.delete('rk');
+      this.triggerChordThrow(isP2Local ? 'p2' : 'p1', 'throw_24', '2');
       return;
     }
 
     // Check simultaneous 3+4 chord (Homing / Signature Special)
-    const lkTime = times.get('lk') ?? 0;
-    const rkTime = times.get('rk') ?? 0;
     if ((btn === 'lk' || btn === 'rk') && Math.abs(lkTime - rkTime) <= CHORD_WINDOW_MS) {
       this.clearPendingChord(isP2Local ? 'p2' : 'p1');
       times.delete('lk');
@@ -835,9 +1016,12 @@ export class Rush3DEngine {
 
     const activeFighter = isP2Local ? this.p2 : this.onlineRole === 'p2' ? this.p2 : this.p1;
     if (activeFighter.move) {
-      const slot = this.resolveDirectionalSlot(btn, isP2Local ? 'p2' : undefined);
-      if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ moveSlot: slot });
-      else this.queueSlot(isP2Local ? this.p2 : this.p1, slot);
+      const resolved = this.resolveDirectionalSlot(btn, isP2Local ? 'p2' : undefined);
+      if (this.mode === 'online' && this.onlineRole === 'p2') {
+        this.sendGuestAction({ moveSlot: resolved.slot, isJustFrame: resolved.isJustFrame });
+      } else {
+        this.queueSlot(isP2Local ? this.p2 : this.p1, resolved.slot, resolved.isJustFrame);
+      }
       return;
     }
 
@@ -849,9 +1033,10 @@ export class Rush3DEngine {
         this.p2PendingSingleBtn = null;
         this.p2ChordTimer = null;
         if (fireBtn && this.phase === 'FIGHTING') {
-          this.queueSlot(this.p2, this.resolveDirectionalSlot(fireBtn, 'p2'));
+          const resolved = this.resolveDirectionalSlot(fireBtn, 'p2');
+          this.queueSlot(this.p2, resolved.slot, resolved.isJustFrame);
         }
-      }, 48);
+      }, 42);
     } else {
       this.clearPendingChord('p1');
       this.pendingSingleBtn = btn;
@@ -860,12 +1045,19 @@ export class Rush3DEngine {
         this.pendingSingleBtn = null;
         this.chordTimer = null;
         if (fireBtn && this.phase === 'FIGHTING') {
-          const slot = this.resolveDirectionalSlot(fireBtn, this.mode === 'local2p' ? 'p1' : undefined);
-          if (this.mode === 'online' && this.onlineRole === 'p2') this.sendGuestAction({ moveSlot: slot });
-          else this.queueSlot(this.p1, slot);
+          const resolved = this.resolveDirectionalSlot(fireBtn, this.mode === 'local2p' ? 'p1' : undefined);
+          if (this.mode === 'online' && this.onlineRole === 'p2') {
+            this.sendGuestAction({ moveSlot: resolved.slot, isJustFrame: resolved.isJustFrame });
+          } else {
+            this.queueSlot(this.p1, resolved.slot, resolved.isJustFrame);
+          }
         }
-      }, 48);
+      }, 42);
     }
+  }
+
+  private btnToMask(btn: 'lp' | 'rp' | 'lk' | 'rk'): number {
+    return btn === 'lp' ? BTN_1 : btn === 'rp' ? BTN_2 : btn === 'lk' ? BTN_3 : BTN_4;
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
@@ -909,97 +1101,93 @@ export class Rush3DEngine {
     if (this.phase !== 'FIGHTING') return;
     combatSound.unlock();
 
-    const now = performance.now();
-
     if (this.mode === 'local2p') {
-      // P1 double-tap dash (A / D)
-      if (key === 'a') {
-        if (this.lastTapDir === 'left' && now - this.lastTapTime < 240) this.queuedDashBack = true;
-        this.lastTapDir = 'left';
-        this.lastTapTime = now;
-      } else if (key === 'd') {
-        if (this.lastTapDir === 'right' && now - this.lastTapTime < 240) this.queuedDashFwd = true;
-        this.lastTapDir = 'right';
-        this.lastTapTime = now;
-      }
-
-      // P2 double-tap dash (ArrowLeft = forward, ArrowRight = back)
-      if (key === 'arrowleft') {
-        if (this.p2LastTapDir === 'left' && now - this.p2LastTapTime < 240) this.p2QueuedDashFwd = true;
-        this.p2LastTapDir = 'left';
-        this.p2LastTapTime = now;
-      } else if (key === 'arrowright') {
-        if (this.p2LastTapDir === 'right' && now - this.p2LastTapTime < 240) this.p2QueuedDashBack = true;
-        this.p2LastTapDir = 'right';
-        this.p2LastTapTime = now;
-      }
-
-      // P1 attacks: F(LP) G(RP) R(LK) T(RK), F+G or H (Throw), R+T or Y (Special)
-      if (key === 'f') this.handleAttackButtonDown('lp', 'p1');
-      else if (key === 'g') this.handleAttackButtonDown('rp', 'p1');
-      else if (key === 'r') this.handleAttackButtonDown('lk', 'p1');
-      else if (key === 't') this.handleAttackButtonDown('rk', 'p1');
-      else if (key === 'h') {
-        if (this.pendingThrow && this.pendingThrow.defenderId === 'p1') this.breakThrow();
+      // P1 attacks: F(1) G(2) R(3) T(4), F+G/H(Throw), R+T/Y(Special)
+      if (key === 'f' || key === 'g' || key === 'r' || key === 't') {
+        const b = key === 'f' ? 'lp' : key === 'g' ? 'rp' : key === 'r' ? 'lk' : 'rk';
+        this.p1Device = 'keyboard';
+        this.p1KbdBtnMask |= this.btnToMask(b);
+        this.handleAttackButtonDown(b, 'p1');
+      } else if (key === 'h') {
+        this.p1Device = 'keyboard';
+        if (this.pendingThrow && this.pendingThrow.defenderId === 'p1') this.attemptBreakThrow('p1', 'any');
         else this.queueSlot(this.p1, 'throw_12');
       } else if (key === 'y') {
+        this.p1Device = 'keyboard';
         this.queueSlot(this.p1, 'special_34');
       }
-
-      // P2 attacks: J/Num4(LP) K/Num5(RP) U/Num1(LK) I/Num2(RK), J+K or O/Num6(Throw), U+I or L/Num3(Special)
-      else if (key === 'j' || code === 'Numpad4') this.handleAttackButtonDown('lp', 'p2');
-      else if (key === 'k' || code === 'Numpad5') this.handleAttackButtonDown('rp', 'p2');
-      else if (key === 'u' || code === 'Numpad1') this.handleAttackButtonDown('lk', 'p2');
-      else if (key === 'i' || code === 'Numpad2') this.handleAttackButtonDown('rk', 'p2');
-      else if (key === 'o' || code === 'Numpad6') {
-        if (this.pendingThrow && this.pendingThrow.defenderId === 'p2') this.breakThrow();
+      // P2 attacks: J/Num4(1) K/Num5(2) U/Num1(3) I/Num2(4), O/Num6(Throw), L/Num3(Special)
+      else if (key === 'j' || code === 'Numpad4') {
+        this.p2Device = 'keyboard';
+        this.p2KbdBtnMask |= BTN_1;
+        this.handleAttackButtonDown('lp', 'p2');
+      } else if (key === 'k' || code === 'Numpad5') {
+        this.p2Device = 'keyboard';
+        this.p2KbdBtnMask |= BTN_2;
+        this.handleAttackButtonDown('rp', 'p2');
+      } else if (key === 'u' || code === 'Numpad1') {
+        this.p2Device = 'keyboard';
+        this.p2KbdBtnMask |= BTN_3;
+        this.handleAttackButtonDown('lk', 'p2');
+      } else if (key === 'i' || code === 'Numpad2') {
+        this.p2Device = 'keyboard';
+        this.p2KbdBtnMask |= BTN_4;
+        this.handleAttackButtonDown('rk', 'p2');
+      } else if (key === 'o' || code === 'Numpad6') {
+        this.p2Device = 'keyboard';
+        if (this.pendingThrow && this.pendingThrow.defenderId === 'p2') this.attemptBreakThrow('p2', 'any');
         else this.queueSlot(this.p2, 'throw_12');
       } else if (key === 'l' || code === 'Numpad3') {
+        this.p2Device = 'keyboard';
         this.queueSlot(this.p2, 'special_34');
       }
       return;
     }
 
-    // Single-player / Online double-tap dash detection
-    if (key === 'a' || key === 'arrowleft') {
-      if (this.lastTapDir === 'left' && now - this.lastTapTime < 240) {
-        this.queuedDashBack = true;
-      }
-      this.lastTapDir = 'left';
-      this.lastTapTime = now;
-    } else if (key === 'd' || key === 'arrowright') {
-      if (this.lastTapDir === 'right' && now - this.lastTapTime < 240) {
-        this.queuedDashFwd = true;
-      }
-      this.lastTapDir = 'right';
-      this.lastTapTime = now;
-    }
-
-    // Authentic 4-button layout (plus J+K throw & U+I special chords!)
-    if (key === 'j') this.handleAttackButtonDown('lp', 'p1');
-    else if (key === 'k') this.handleAttackButtonDown('rp', 'p1');
-    else if (key === 'u') this.handleAttackButtonDown('lk', 'p1');
-    else if (key === 'i') this.handleAttackButtonDown('rk', 'p1');
-    else if (key === 'l') this.triggerMoveSlot('crouch_lk');
+    // Single-player / Online 4-button + chords
+    this.p1Device = 'keyboard';
+    if (key === 'j' || key === 'k' || key === 'u' || key === 'i') {
+      const b = key === 'j' ? 'lp' : key === 'k' ? 'rp' : key === 'u' ? 'lk' : 'rk';
+      this.p1KbdBtnMask |= this.btnToMask(b);
+      this.handleAttackButtonDown(b, 'p1');
+    } else if (key === 'l') this.triggerMoveSlot('crouch_lk');
     else if (key === 'o') this.triggerMoveSlot('throw_12');
     else if (key === 'r' && this.mode === 'training') this.resetTrainingPositions();
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
-    this.keys.delete(e.key.toLowerCase());
-    this.heldCodes.delete(e.code);
+    const key = e.key.toLowerCase();
+    const code = e.code;
+    this.keys.delete(key);
+    this.heldCodes.delete(code);
+
+    if (this.mode === 'local2p') {
+      if (key === 'f') this.p1KbdBtnMask &= ~BTN_1;
+      if (key === 'g') this.p1KbdBtnMask &= ~BTN_2;
+      if (key === 'r') this.p1KbdBtnMask &= ~BTN_3;
+      if (key === 't') this.p1KbdBtnMask &= ~BTN_4;
+      if (key === 'j' || code === 'Numpad4') this.p2KbdBtnMask &= ~BTN_1;
+      if (key === 'k' || code === 'Numpad5') this.p2KbdBtnMask &= ~BTN_2;
+      if (key === 'u' || code === 'Numpad1') this.p2KbdBtnMask &= ~BTN_3;
+      if (key === 'i' || code === 'Numpad2') this.p2KbdBtnMask &= ~BTN_4;
+    } else {
+      if (key === 'j') this.p1KbdBtnMask &= ~BTN_1;
+      if (key === 'k') this.p1KbdBtnMask &= ~BTN_2;
+      if (key === 'u') this.p1KbdBtnMask &= ~BTN_3;
+      if (key === 'i') this.p1KbdBtnMask &= ~BTN_4;
+    }
   }
 
-  private queueSlot(f: FighterState, slot: MoveSlot): void {
+  private queueSlot(f: FighterState, slot: MoveSlot, isJustFrame = false): void {
     if (f.move) {
       f.bufferedSlot = slot;
       f.bufferTimer = 14;
       return;
     }
-    this.tryStartSlot(f, slot);
+    this.tryStartSlot(f, slot, isJustFrame);
   }
 
-  private tryStartSlot(f: FighterState, slot: MoveSlot): boolean {
+  private tryStartSlot(f: FighterState, slot: MoveSlot, isJustFrame = false): boolean {
     if (f.hitstunFrames > 0 || f.blockstunFrames > 0 || f.airborne || f.knockdownFrames > 0 || f.wakeupFrames > 0) {
       return false;
     }
@@ -1015,6 +1203,7 @@ export class Rush3DEngine {
         f.moveEvaded = false;
         f.moveDucked = false;
         f.moveWhiffed = false;
+        f.moveJustFrame = false;
         f.bufferedSlot = null;
         f.bufferTimer = 0;
         combatSound.playWhoosh(Boolean(def.isSteelHand || def.homing));
@@ -1031,18 +1220,42 @@ export class Rush3DEngine {
     f.moveEvaded = false;
     f.moveDucked = false;
     f.moveWhiffed = false;
+    f.moveJustFrame = isJustFrame && slot === 'cd_rp';
     f.dashFrames = 0;
+    f.crouchDashFrames = 0;
     f.sidestepFrames = 0;
     f.bufferedSlot = null;
     f.bufferTimer = 0;
-    combatSound.playWhoosh(Boolean(def.isSteelHand || def.homing));
+
+    if (f.moveJustFrame) {
+      combatSound.playElectric();
+      this.setRimFlash(f, 'just', 18);
+      this.setCallout('ELECTRIC!', f.id, 'gold');
+      this.camZoomPunch = Math.max(this.camZoomPunch, 0.25);
+    } else {
+      combatSound.playWhoosh(Boolean(def.isSteelHand || def.homing));
+    }
     return true;
+  }
+
+  private setRimFlash(f: FighterState, kind: RimFlashKind, frames: number): void {
+    f.rimFlashKind = kind;
+    f.rimFlashFrames = frames;
+  }
+
+  private attemptBreakThrow(defenderId: 'p1' | 'p2', inputBtn: ThrowBreakType | 'any'): void {
+    if (!this.pendingThrow || this.pendingThrow.defenderId !== defenderId) return;
+    if (inputBtn !== 'any' && inputBtn !== this.pendingThrow.breakType) {
+      return;
+    }
+    this.breakThrow();
   }
 
   private breakThrow(): void {
     if (!this.pendingThrow) return;
     const att = this.pendingThrow.attackerId === 'p1' ? this.p1 : this.p2;
     const def = this.pendingThrow.defenderId === 'p1' ? this.p1 : this.p2;
+    const req = this.pendingThrow.breakType;
 
     this.pendingThrow = null;
     _dir.subVectors(def.pos, att.pos);
@@ -1050,19 +1263,21 @@ export class Rush3DEngine {
     if (_dir.lengthSq() > 0.0001) _dir.normalize();
     else _dir.set(1, 0, 0);
 
-    att.pos.addScaledVector(_dir, -0.55);
-    def.pos.addScaledVector(_dir, 0.55);
+    att.pos.addScaledVector(_dir, -0.58);
+    def.pos.addScaledVector(_dir, 0.58);
     att.move = null;
     def.blockstunFrames = 0;
-    this.hitstopFrames = 6;
+    this.hitstopFrames = 7;
+    this.camZoomPunch = Math.max(this.camZoomPunch, 0.28);
+    this.setRimFlash(def, 'break', 14);
     combatSound.playEvade();
-    this.setCallout('TECH BREAK', def.id, 'emerald');
+    this.setCallout(`TECH BREAK (${req})`, def.id, 'emerald');
     const mid = _tmp.lerpVectors(att.pos, def.pos, 0.5);
     mid.y = 1.25;
-    this.spawnHitFx(mid, '#34d399', 12);
+    this.spawnHitFx(mid, '#34d399', 14);
     this.recordFrame(att.id, {
       moveName: 'Throw Break',
-      input: 'J+K',
+      input: req,
       height: 'THROW',
       startup: 11,
       advantage: 0,
@@ -1093,8 +1308,10 @@ export class Rush3DEngine {
     if (_dir.lengthSq() > 0.0001) _dir.normalize();
     def.pos.addScaledVector(_dir, m.pushbackHit);
 
-    this.hitstopFrames = 9;
-    this.screenShake = 0.25;
+    this.hitstopFrames = 10;
+    this.screenShake = 0.26;
+    this.camZoomPunch = Math.max(this.camZoomPunch, 0.55);
+    this.camFovPunch = Math.max(this.camFovPunch, 3.2);
     const impact = _tmp.lerpVectors(att.pos, def.pos, 0.55);
     impact.y = 1.22;
     this.spawnHitFx(impact, '#f43f5e', 18);
@@ -1103,7 +1320,7 @@ export class Rush3DEngine {
 
     this.recordFrame(att.id, {
       moveName: m.name,
-      input: m.input,
+      input: m.notation,
       height: 'THROW',
       startup: m.startup,
       advantage: m.onHit,
@@ -1117,11 +1334,21 @@ export class Rush3DEngine {
     this.lastRafTime = performance.now();
     const tick = (now: number) => {
       if (this.disposed) return;
-      const dt = Math.min(0.05, Math.max(0, (now - this.lastRafTime) / 1000));
+      const rawDt = Math.min(0.05, Math.max(0, (now - this.lastRafTime) / 1000));
       this.lastRafTime = now;
 
-      this.simTime += dt;
-      this.accumulator += dt;
+      // Decoupled presentation slow-mo for dramatic final-round KOs!
+      if (this.slowMoTimer > 0) {
+        this.slowMoTimer = Math.max(0, this.slowMoTimer - rawDt);
+        const progress = 1 - this.slowMoTimer / 0.85;
+        this.timeScale = THREE.MathUtils.lerp(0.22, 1.0, progress * progress);
+      } else {
+        this.timeScale = 1.0;
+      }
+
+      const simDt = rawDt * this.timeScale;
+      this.simTime += simDt;
+      this.accumulator += simDt;
       while (this.accumulator >= FIXED_DT) {
         this.stepFixed();
         this.accumulator -= FIXED_DT;
@@ -1129,11 +1356,12 @@ export class Rush3DEngine {
 
       this.arena.update(this.simTime);
       this.syncTransforms();
-      this.updateCamera(dt);
-      this.updateFx(dt);
+      this.updateLimbTrails(rawDt);
+      this.updateCamera(rawDt);
+      this.updateFx(rawDt * Math.max(0.35, this.timeScale));
       this.renderer.render(this.scene, this.camera);
 
-      this.hudThrottle += dt;
+      this.hudThrottle += rawDt;
       if (this.hudThrottle >= 0.05) {
         this.hudThrottle = 0;
         this.emitHud();
@@ -1196,6 +1424,18 @@ export class Rush3DEngine {
       }
     }
     if (this.screenShake > 0) this.screenShake = Math.max(0, this.screenShake - 0.025);
+    if (this.p1.rimFlashFrames > 0) this.p1.rimFlashFrames--;
+    if (this.p2.rimFlashFrames > 0) this.p2.rimFlashFrames--;
+
+    // Always poll gamepads so controller count & edge triggers stay hot
+    const gp = readGamepads();
+    this.gamepadCount = gp.count;
+    this.pollGamepadEdges(gp.pads[0], 'p1');
+    if (this.mode === 'local2p') {
+      this.pollGamepadEdges(gp.pads[1], 'p2');
+    }
+    this.lastPad1 = gp.pads[0];
+    this.lastPad2 = gp.pads[1];
 
     if (this.phase === 'PAUSED' || this.phase === 'TITLE' || this.phase === 'SELECT' || this.phase === 'MATCH_END') {
       return;
@@ -1209,17 +1449,24 @@ export class Rush3DEngine {
       this.p2.pos.z = THREE.MathUtils.lerp(this.p2.pos.z, this.remoteTargetP2.z, 0.35);
 
       this.inputSendTimer += FIXED_DT;
-      const back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack;
-      const fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd;
-      const stepUp = this.keys.has('w') || this.keys.has('arrowup') || this.touchStepSide === -1;
+      const back = this.keys.has('a') || this.keys.has('arrowleft') || this.touchMoveBack || Boolean(this.lastPad1?.left);
+      const fwd = this.keys.has('d') || this.keys.has('arrowright') || this.touchMoveFwd || Boolean(this.lastPad1?.right);
+      const stepUp = this.keys.has('w') || this.keys.has('arrowup') || this.touchStepSide === -1 || Boolean(this.lastPad1?.up);
       const stepDown = this.keys.has('s') || this.keys.has('arrowdown') || this.touchStepSide === 1;
-      const crouch = this.keys.has(' ') || this.touchCrouch;
-      const wantDashBack = this.queuedDashBack || (this.keys.has('shift') && back);
-      const wantDashFwd = this.queuedDashFwd || (this.keys.has('shift') && fwd);
+      const crouch = this.keys.has(' ') || this.touchCrouch || Boolean(this.lastPad1?.down);
+
+      const dir = composeNumpadDir(fwd, back, crouch, stepUp || stepDown);
+      const btnMask = this.p1KbdBtnMask | this.p1PadBtnMask;
+      const mot = this.p1Buffer.record(dir, btnMask, this.p1Device);
+
+      const wantDashBack = this.queuedDashBack || mot.dashBack || (this.keys.has('shift') && back);
+      const wantDashFwd = this.queuedDashFwd || mot.dashFwd || (this.keys.has('shift') && fwd);
+      const wantCrouchDash = this.queuedCrouchDash || mot.crouchDash || mot.qcf;
       this.queuedDashBack = false;
       this.queuedDashFwd = false;
-      const sig = `${back?1:0}${fwd?1:0}${stepUp?1:0}${stepDown?1:0}${crouch?1:0}${wantDashBack?1:0}${wantDashFwd?1:0}`;
-      if (sig !== this.lastInputSig || wantDashBack || wantDashFwd || this.inputSendTimer >= 0.05) {
+      this.queuedCrouchDash = false;
+      const sig = `${back?1:0}${fwd?1:0}${stepUp?1:0}${stepDown?1:0}${crouch?1:0}${wantDashBack?1:0}${wantDashFwd?1:0}${wantCrouchDash?1:0}`;
+      if (sig !== this.lastInputSig || wantDashBack || wantDashFwd || wantCrouchDash || this.inputSendTimer >= 0.05) {
         this.lastInputSig = sig;
         this.inputSendTimer = 0;
         this.callbacks.onLocalInput?.({
@@ -1230,6 +1477,7 @@ export class Rush3DEngine {
           holdingCrouch: crouch,
           wantDashBack,
           wantDashFwd,
+          wantCrouchDash,
         });
       }
       return;
@@ -1264,6 +1512,15 @@ export class Rush3DEngine {
             this.bannerText = this.winner === 'p1' ? 'VICTORY' : 'DEFEAT';
           }
           this.bannerSub = `${this.p1Rounds} – ${this.p2Rounds}`;
+          if (!this.matchEndReported) {
+            this.matchEndReported = true;
+            if (this.mode === 'local2p') {
+              if (this.winner === 'p1') this.p1SetWins++;
+              else this.p2SetWins++;
+            } else if (this.mode === 'online' && this.onlineRole === 'p1') {
+              this.callbacks.onMatchEnd?.(this.winner);
+            }
+          }
           this.emitHud();
         } else {
           this.roundNumber++;
@@ -1346,33 +1603,98 @@ export class Rush3DEngine {
     this.maybeEmitHostSnapshot();
   }
 
+  private pollGamepadEdges(pad: GamepadRead, side: 'p1' | 'p2'): void {
+    const prev = side === 'p1' ? this.lastPad1 : this.lastPad2;
+    if (!pad.connected) {
+      if (side === 'p1') this.p1PadBtnMask = 0;
+      else this.p2PadBtnMask = 0;
+      return;
+    }
+
+    const mask =
+      (pad.btn1 ? BTN_1 : 0) |
+      (pad.btn2 ? BTN_2 : 0) |
+      (pad.btn3 ? BTN_3 : 0) |
+      (pad.btn4 ? BTN_4 : 0);
+
+    if (side === 'p1') {
+      this.p1PadBtnMask = mask;
+      if (pad.anyActive) this.p1Device = 'gamepad';
+    } else {
+      this.p2PadBtnMask = mask;
+      if (pad.anyActive) this.p2Device = 'gamepad';
+    }
+
+    if (this.phase !== 'FIGHTING') return;
+    if (!prev) return;
+
+    const rise = (cur: boolean, old: boolean) => cur && !old;
+    if (rise(pad.btn1, prev.btn1)) this.handleAttackButtonDown('lp', side);
+    if (rise(pad.btn2, prev.btn2)) this.handleAttackButtonDown('rp', side);
+    if (rise(pad.btn3, prev.btn3)) this.handleAttackButtonDown('lk', side);
+    if (rise(pad.btn4, prev.btn4)) this.handleAttackButtonDown('rk', side);
+    if (rise(pad.throw12, prev.throw12)) this.triggerChordThrow(side, 'throw_12', '1+2');
+    if (rise(pad.throw13, prev.throw13)) this.triggerChordThrow(side, 'throw_13', '1');
+    if (rise(pad.throw24, prev.throw24)) this.triggerChordThrow(side, 'throw_24', '2');
+    if (rise(pad.special34, prev.special34)) {
+      if (this.mode === 'online' && this.onlineRole === 'p2') {
+        this.sendGuestAction({ moveSlot: 'special_34' });
+      } else {
+        this.queueSlot(side === 'p2' ? this.p2 : this.p1, 'special_34');
+      }
+    }
+  }
+
   private gatherP1Input(): void {
     const isLocal2P = this.mode === 'local2p';
-    const back = this.keys.has('a') || (!isLocal2P && this.keys.has('arrowleft')) || this.touchMoveBack;
-    const fwd = this.keys.has('d') || (!isLocal2P && this.keys.has('arrowright')) || this.touchMoveFwd;
-    const stepUp = this.keys.has('w') || (!isLocal2P && this.keys.has('arrowup')) || this.touchStepSide === -1;
+    const back = this.keys.has('a') || (!isLocal2P && this.keys.has('arrowleft')) || this.touchMoveBack || Boolean(this.lastPad1?.left);
+    const fwd = this.keys.has('d') || (!isLocal2P && this.keys.has('arrowright')) || this.touchMoveFwd || Boolean(this.lastPad1?.right);
+    const stepUp = this.keys.has('w') || (!isLocal2P && this.keys.has('arrowup')) || this.touchStepSide === -1 || Boolean(this.lastPad1?.up);
     const stepDown = this.keys.has('s') || (!isLocal2P && this.keys.has('arrowdown')) || this.touchStepSide === 1;
     const crouch =
-      this.keys.has(' ') || (isLocal2P && this.heldCodes.has('ShiftLeft')) || this.touchCrouch;
+      this.keys.has(' ') || (isLocal2P && this.heldCodes.has('ShiftLeft')) || this.touchCrouch || Boolean(this.lastPad1?.down);
+
+    const dir = composeNumpadDir(fwd, back, crouch, stepUp || stepDown);
+    const btnMask = this.p1KbdBtnMask | this.p1PadBtnMask;
+    const mot = this.p1Buffer.record(dir, btnMask, this.p1Device);
+
+    // KBD cancel: pressing db/b during backdash recovery cleanly frees dash to re-dash!
+    if (mot.kbdCancel && this.p1.dashFrames > 0 && this.p1.dashFrames < 7) {
+      this.p1.dashFrames = 0;
+    }
 
     this.p1.moveAxisX = (fwd ? 1 : 0) - (back ? 1 : 0);
     this.p1.moveAxisZ = (stepDown ? 1 : 0) - (stepUp ? 1 : 0);
     this.p1.holdingBack = back && !fwd;
     this.p1.holdingFwd = fwd && !back;
     this.p1.holdingCrouch = crouch;
-    this.p1.wantDashBack = this.queuedDashBack || (!isLocal2P && this.keys.has('shift') && back);
-    this.p1.wantDashFwd = this.queuedDashFwd || (!isLocal2P && this.keys.has('shift') && fwd);
+    this.p1.wantDashBack = this.queuedDashBack || mot.dashBack || (!isLocal2P && this.keys.has('shift') && back);
+    this.p1.wantDashFwd = this.queuedDashFwd || mot.dashFwd || (!isLocal2P && this.keys.has('shift') && fwd);
+    this.p1.wantCrouchDash = this.queuedCrouchDash || mot.crouchDash || mot.qcf;
     this.queuedDashBack = false;
     this.queuedDashFwd = false;
+    this.queuedCrouchDash = false;
   }
 
   private gatherLocalP2Input(): void {
-    // P2 stands on the right facing left: ArrowLeft = fwd, ArrowRight = back/block
-    const fwd = this.keys.has('arrowleft');
-    const back = this.keys.has('arrowright');
-    const stepUp = this.keys.has('arrowup');
+    // P2 stands on the right facing left: ArrowLeft / padLeft = fwd, ArrowRight / padRight = back/block
+    const fwd = this.keys.has('arrowleft') || Boolean(this.lastPad2?.left);
+    const back = this.keys.has('arrowright') || Boolean(this.lastPad2?.right);
+    const stepUp = this.keys.has('arrowup') || Boolean(this.lastPad2?.up);
     const stepDown = this.keys.has('arrowdown');
-    const crouch = this.heldCodes.has('ShiftRight') || this.keys.has('/') || this.heldCodes.has('Numpad0');
+    const crouch =
+      this.heldCodes.has('ShiftRight') ||
+      this.keys.has('/') ||
+      this.heldCodes.has('Numpad0') ||
+      Boolean(this.lastPad2?.down);
+
+    const dir = composeNumpadDir(fwd, back, crouch, stepUp || stepDown);
+    const btnMask = this.p2KbdBtnMask | this.p2PadBtnMask;
+    const mot = this.p2Buffer.record(dir, btnMask, this.p2Device);
+
+    if (mot.kbdCancel && this.p2.dashFrames > 0 && this.p2.dashFrames < 7) {
+      this.p2.dashFrames = 0;
+    }
 
     this.p2.moveAxisX = (fwd ? 1 : 0) - (back ? 1 : 0);
     // Invert Z sign so ArrowUp steps into background (-Z) and ArrowDown toward camera (+Z) when facing left
@@ -1380,10 +1702,12 @@ export class Rush3DEngine {
     this.p2.holdingBack = back && !fwd;
     this.p2.holdingFwd = fwd && !back;
     this.p2.holdingCrouch = crouch;
-    this.p2.wantDashBack = this.p2QueuedDashBack;
-    this.p2.wantDashFwd = this.p2QueuedDashFwd;
+    this.p2.wantDashBack = this.p2QueuedDashBack || mot.dashBack;
+    this.p2.wantDashFwd = this.p2QueuedDashFwd || mot.dashFwd;
+    this.p2.wantCrouchDash = this.p2QueuedCrouchDash || mot.crouchDash || mot.qcf;
     this.p2QueuedDashBack = false;
     this.p2QueuedDashFwd = false;
+    this.p2QueuedCrouchDash = false;
   }
 
   private gatherRemoteP2Input(): void {
@@ -1395,8 +1719,11 @@ export class Rush3DEngine {
     this.p2.holdingCrouch = r.holdingCrouch;
     this.p2.wantDashBack = this.pendingRemoteDashBack || Boolean(r.wantDashBack);
     this.p2.wantDashFwd = this.pendingRemoteDashFwd || Boolean(r.wantDashFwd);
+    this.p2.wantCrouchDash = this.pendingRemoteCrouchDash || Boolean(r.wantCrouchDash);
     this.pendingRemoteDashBack = false;
     this.pendingRemoteDashFwd = false;
+    this.pendingRemoteCrouchDash = false;
+    this.pendingRemoteJustFrame = false;
   }
 
   private serializeFighter(f: FighterState): OnlineFighterSnapshot {
@@ -1415,9 +1742,11 @@ export class Rush3DEngine {
       juggleHits: f.juggleHits,
       moveSlot: f.move?.slot ?? null,
       moveFrame: f.moveFrame,
+      moveJustFrame: f.moveJustFrame,
       hitstunFrames: f.hitstunFrames,
       blockstunFrames: f.blockstunFrames,
       dashFrames: f.dashFrames,
+      crouchDashFrames: f.crouchDashFrames,
       sidestepFrames: f.sidestepFrames,
       sidestepSign: f.sidestepSign,
       moveAxisX: f.moveAxisX,
@@ -1426,6 +1755,8 @@ export class Rush3DEngine {
       comboCount: f.comboCount,
       comboDamage: f.comboDamage,
       lastFrameReadout: f.lastFrameReadout,
+      rimFlashKind: f.rimFlashKind,
+      rimFlashFrames: f.rimFlashFrames,
     };
   }
 
@@ -1455,6 +1786,7 @@ export class Rush3DEngine {
       calloutTone: this.calloutTone,
       calloutKey: this.calloutKey,
       pendingThrowDefender: this.pendingThrow?.defenderId ?? null,
+      pendingThrowBreak: this.pendingThrow?.breakType ?? '1+2',
       p1: this.serializeFighter(this.p1),
       p2: this.serializeFighter(this.p2),
       fx,
@@ -1648,6 +1980,19 @@ export class Rush3DEngine {
       return;
     }
 
+    if (f.crouchDashFrames > 0) {
+      f.crouchDashFrames--;
+      f.pos.addScaledVector(_dir, f.character.dashSpeed * 0.92);
+      return;
+    }
+
+    if (f.wantCrouchDash) {
+      f.crouchDashFrames = 18;
+      f.dashFrames = 0;
+      combatSound.playSidestep();
+      return;
+    }
+
     if (f.dashFrames > 0) {
       f.dashFrames--;
       const spd = f.dashFrames > 5 ? f.character.dashSpeed : f.character.dashSpeed * 0.48;
@@ -1777,15 +2122,16 @@ export class Rush3DEngine {
 
     if (distLat > m.trackingWidth && !m.homing) return;
 
-    // Duck under HIGH moves & Throws!
-    if ((m.height === 'HIGH' || m.height === 'THROW') && def.holdingCrouch && !def.airborne && !def.move) {
+    // Duck under HIGH moves & Throws! (crouch dash also high-crushes!)
+    const defLowProfile = (def.holdingCrouch || def.crouchDashFrames > 0) && !def.airborne && !def.move;
+    if ((m.height === 'HIGH' || m.height === 'THROW') && defLowProfile) {
       if (!att.moveDucked) {
         att.moveDucked = true;
         combatSound.playEvade();
         this.setCallout(m.height === 'THROW' ? 'THROW DUCK' : 'DUCK', def.id, 'emerald');
         this.recordFrame(att.id, {
           moveName: m.name,
-          input: m.input,
+          input: m.notation,
           height: m.height,
           startup: m.startup,
           advantage: -9,
@@ -1796,18 +2142,20 @@ export class Rush3DEngine {
       return;
     }
 
-    // Grab connects -> enter crisp J+K Throw Tech window!
+    // Grab connects -> enter crisp exact Throw Tech window!
     if (m.height === 'THROW') {
       if (def.airborne) return;
       att.moveConnected = true;
+      const breakType: ThrowBreakType = m.throwBreak ?? '1+2';
       this.pendingThrow = {
         attackerId: att.id,
         defenderId: def.id,
         move: m,
-        framesLeft: 12,
+        breakType,
+        framesLeft: 14,
       };
       combatSound.playBlock(true);
-      this.setCallout('BREAK J+K!', def.id, 'gold');
+      this.setCallout(`BREAK ${breakType}!`, def.id, 'gold');
       this.emitHud();
       return;
     }
@@ -1826,6 +2174,33 @@ export class Rush3DEngine {
       def.hitstunFrames === 0 &&
       def.sidestepFrames === 0;
 
+    // Low Parry! Pressing df (d+f) within window against a LOW attack parries it cleanly for huge punish advantage!
+    const defBuf = def.id === 'p1' ? this.p1Buffer : this.p2Buffer;
+    if (canBlock && m.height === 'LOW' && def.holdingCrouch && def.holdingFwd && defBuf.canLowParry()) {
+      att.move = null;
+      att.airborne = true;
+      att.vy = 4.2;
+      att.hitstunFrames = 32;
+      this.hitstopFrames = 10;
+      this.screenShake = 0.2;
+      this.camZoomPunch = Math.max(this.camZoomPunch, 0.42);
+      this.setRimFlash(def, 'parry', 16);
+      combatSound.playLowParry();
+      this.spawnHitFx(impactPos, '#f59e0b', 16);
+      this.setCallout('LOW PARRY', def.id, 'gold');
+      this.recordFrame(att.id, {
+        moveName: m.name,
+        input: m.notation,
+        height: m.height,
+        startup: m.startup,
+        advantage: -16,
+        outcome: 'LOW PARRY',
+        damage: 0,
+        isUnsafe: true,
+      });
+      return;
+    }
+
     let blocked = false;
     if (canBlock) {
       if (m.height === 'LOW') blocked = def.holdingCrouch && def.holdingBack;
@@ -1835,27 +2210,32 @@ export class Rush3DEngine {
     _dir.set(fx, 0, fz);
 
     if (blocked) {
-      const adv = m.onBlock;
+      // Just-Frame Electric Steel Hand overrides block advantage to +2 with strong pushback!
+      const adv = att.moveJustFrame ? 2 : m.onBlock;
       def.blockstunFrames = Math.max(8, m.recovery + adv);
-      def.pos.addScaledVector(_dir, m.pushbackBlock);
+      def.pos.addScaledVector(_dir, att.moveJustFrame ? m.pushbackBlock * 1.35 : m.pushbackBlock);
       this.hitstopFrames = Math.max(3, m.hitstop - 2);
+      this.setRimFlash(def, att.moveJustFrame ? 'just' : 'guard', 10);
       combatSound.playBlock(Boolean(m.isSteelHand || m.homing));
-      this.spawnHitFx(impactPos, '#7dd3fc', 8);
+      this.spawnHitFx(impactPos, att.moveJustFrame ? '#fde047' : '#7dd3fc', att.moveJustFrame ? 14 : 8);
 
-      if (m.onBlock <= -11) this.setCallout('UNSAFE', def.id, 'emerald');
+      const isUnsafe = adv <= -10;
+      if (att.moveJustFrame) this.setCallout('PLUS +2', att.id, 'gold');
+      else if (isUnsafe) this.setCallout(`${adv}F PUNISH`, def.id, 'emerald');
       this.recordFrame(att.id, {
-        moveName: m.name,
-        input: m.input,
+        moveName: att.moveJustFrame ? `Electric ${m.name}` : m.name,
+        input: m.notation,
         height: m.height,
         startup: m.startup,
         advantage: adv,
-        outcome: 'BLOCK',
+        outcome: att.moveJustFrame ? 'JUST' : 'BLOCK',
         damage: 0,
+        isUnsafe,
       });
       return;
     }
 
-    let dmg = m.damage;
+    let dmg = att.moveJustFrame ? Math.round(m.damage * 1.15) : m.damage;
     if (def.airborne) {
       const scale = Math.max(0.45, 1 - def.juggleHits * 0.14);
       dmg = Math.round(dmg * scale);
@@ -1872,6 +2252,7 @@ export class Rush3DEngine {
     def.bufferedSlot = null;
     def.sidestepFrames = 0;
     def.dashFrames = 0;
+    def.crouchDashFrames = 0;
     def.pos.addScaledVector(_dir, m.pushbackHit);
 
     att.comboCount += 1;
@@ -1881,7 +2262,7 @@ export class Rush3DEngine {
 
     if (m.launches && !def.airborne) {
       def.airborne = true;
-      def.vy = m.launchVelY ?? 6.45;
+      def.vy = (m.launchVelY ?? 6.45) + (att.moveJustFrame ? 0.45 : 0);
       def.airSpin = 0;
       def.juggleHits = 1;
       def.hitstunFrames = 32;
@@ -1896,24 +2277,39 @@ export class Rush3DEngine {
       def.hitstunFrames = Math.max(12, m.recovery + adv);
     }
 
-    this.hitstopFrames = isCounter ? m.hitstop + 3 : m.hitstop;
-    this.screenShake = Math.max(this.screenShake, isCounter || m.launches ? 0.24 : m.isSteelHand ? 0.16 : 0.08);
+    const heavyTier = isCounter || att.moveJustFrame || Boolean(m.launches);
+    this.hitstopFrames = att.moveJustFrame ? m.hitstop + 4 : isCounter ? m.hitstop + 3 : m.hitstop;
+    this.screenShake = Math.max(this.screenShake, heavyTier ? 0.26 : m.isSteelHand ? 0.16 : 0.08);
+    if (heavyTier) {
+      this.camZoomPunch = Math.max(this.camZoomPunch, att.moveJustFrame ? 0.65 : isCounter ? 0.52 : 0.38);
+      this.camFovPunch = Math.max(this.camFovPunch, att.moveJustFrame ? 4.2 : 2.6);
+      this.setRimFlash(def, att.moveJustFrame ? 'just' : 'counter', 14);
+    }
 
-    const fxColor = isCounter ? '#fbbf24' : m.isSteelHand ? '#38bdf8' : isPunish ? '#34d399' : '#f43f5e';
-    this.spawnHitFx(impactPos, fxColor, isCounter || m.launches ? 18 : 11);
-    combatSound.playHit(Boolean(m.launches || m.knockdown || m.damage >= 20), isCounter, Boolean(m.isSteelHand));
+    const fxColor = att.moveJustFrame
+      ? '#fde047'
+      : isCounter
+        ? '#fbbf24'
+        : m.isSteelHand
+          ? '#38bdf8'
+          : isPunish
+            ? '#34d399'
+            : '#f43f5e';
+    this.spawnHitFx(impactPos, fxColor, heavyTier ? 18 : 11);
+    combatSound.playHit(Boolean(m.launches || m.knockdown || m.damage >= 20), isCounter || att.moveJustFrame, Boolean(m.isSteelHand));
 
-    if (isCounter) this.setCallout('COUNTER', att.id, 'gold');
+    if (att.moveJustFrame) this.setCallout('ELECTRIC!', att.id, 'gold');
+    else if (isCounter) this.setCallout('COUNTER', att.id, 'gold');
     else if (isPunish) this.setCallout('PUNISH', att.id, 'emerald');
     else if (m.launches && def.airborne) this.setCallout('LAUNCH', att.id, 'sky');
 
     this.recordFrame(att.id, {
-      moveName: m.name,
-      input: m.input,
+      moveName: att.moveJustFrame ? `Electric ${m.name}` : m.name,
+      input: m.notation,
       height: m.height,
       startup: m.startup,
       advantage: adv,
-      outcome: isCounter ? 'COUNTER' : isPunish ? 'PUNISH' : 'HIT',
+      outcome: att.moveJustFrame ? 'JUST' : isCounter ? 'COUNTER' : isPunish ? 'PUNISH' : 'HIT',
       damage: dmg,
     });
   }
@@ -1991,9 +2387,14 @@ export class Rush3DEngine {
 
   private endRoundByKO(): void {
     this.phase = 'ROUND_END';
-    this.phaseTimerFrames = 110;
+    this.phaseTimerFrames = 116;
     this.hitstopFrames = 14;
-    this.screenShake = 0.28;
+    this.screenShake = 0.34;
+    const isFinalRound = this.p1Rounds >= 1 && this.p2.hp <= 0 || this.p2Rounds >= 1 && this.p1.hp <= 0;
+    this.slowMoTimer = isFinalRound ? 0.85 : 0.45;
+    this.camZoomPunch = isFinalRound ? 1.15 : 0.65;
+    this.camFovPunch = isFinalRound ? 6.5 : 3.2;
+    combatSound.playKOImpact();
     combatSound.playRoundGong(true);
 
     if (this.p1.hp <= 0 && this.p2.hp <= 0) {
@@ -2006,13 +2407,13 @@ export class Rush3DEngine {
       this.bannerText = 'K.O.';
       this.bannerSub = `${this.p1.character.name} TAKES ROUND ${this.roundNumber}`;
       this.p2.airborne = true;
-      this.p2.vy = 3.8;
+      this.p2.vy = 4.2;
     } else {
       this.p2Rounds++;
       this.bannerText = 'K.O.';
       this.bannerSub = `${this.p2.character.name} TAKES ROUND ${this.roundNumber}`;
       this.p1.airborne = true;
-      this.p1.vy = 3.8;
+      this.p1.vy = 4.2;
     }
     this.emitHud();
   }
@@ -2053,6 +2454,7 @@ export class Rush3DEngine {
       if (f.moveFrame <= m.startup + m.active) return { state: 'attack' as const, progress: (f.moveFrame - m.startup) / m.active, phase: 'active' as const };
       return { state: 'attack' as const, progress: (f.moveFrame - m.startup - m.active) / m.recovery, phase: 'recovery' as const };
     }
+    if (f.crouchDashFrames > 0) return { state: 'crouch_dash' as const, progress: 0, phase: 'active' as const };
     if (f.dashFrames > 0) {
       const isBack = f.dashDir.dot(_dir.subVectors(f.id === 'p1' ? this.p2.pos : this.p1.pos, f.pos)) < 0;
       return { state: isBack ? ('dash_back' as const) : ('dash_fwd' as const), progress: 0, phase: 'active' as const };
@@ -2064,9 +2466,25 @@ export class Rush3DEngine {
     return { state: 'idle' as const, progress: 0, phase: 'active' as const };
   }
 
+  private getRimFlashColor(kind: RimFlashKind): string | null {
+    switch (kind) {
+      case 'guard': return '#e2e8f0';
+      case 'parry': return '#f59e0b';
+      case 'break': return '#34d399';
+      case 'counter': return '#fbbf24';
+      case 'just': return '#fde047';
+      default: return null;
+    }
+  }
+
   private syncTransforms(): void {
     [this.p1, this.p2].forEach((f) => {
-      f.rig.root.position.set(f.pos.x, 0, f.pos.z);
+      // Micro hitstop tremor on struck fighter makes heavy impacts snap!
+      const tremor =
+        this.hitstopFrames > 0 && f.hitstunFrames > 0
+          ? (Math.random() - 0.5) * 0.085
+          : 0;
+      f.rig.root.position.set(f.pos.x + tremor, 0, f.pos.z);
       f.rig.root.rotation.y = f.facingYaw;
       const derived = this.derivePoseState(f);
       applyFighterPose(f.rig, {
@@ -2080,25 +2498,67 @@ export class Rush3DEngine {
         heightOffset: f.pos.y,
         airSpin: f.airSpin,
         isSteelActive: Boolean(f.move?.isSteelHand),
+        isJustFrame: f.moveJustFrame,
+        rimFlashColor: f.rimFlashFrames > 0 ? this.getRimFlashColor(f.rimFlashKind) : null,
+        rimFlashIntensity: f.rimFlashFrames > 0 ? Math.min(1, f.rimFlashFrames / 12) : 0,
       });
     });
+  }
+
+  private updateLimbTrails(dt: number): void {
+    const drive = (f: FighterState, pool: LimbTrailPool) => {
+      const m = f.move;
+      const inArc = Boolean(m && f.moveFrame >= Math.max(1, m.startup - 2) && f.moveFrame <= m.startup + m.active + 2);
+      const trailColor = !m
+        ? '#38bdf8'
+        : f.moveJustFrame || m.height === 'THROW'
+          ? '#fde047'
+          : m.homing
+            ? '#38bdf8'
+            : m.height === 'LOW'
+              ? '#fb923c'
+              : m.height === 'MID'
+                ? '#f59e0b'
+                : '#e2e8f0';
+
+      const pose = m?.pose ?? null;
+      const useLH = inArc && (pose === 'jab' || pose === 'hook' || pose === 'throw_grab');
+      const useRH = inArc && (pose === 'cross' || pose === 'straight_heavy' || pose === 'uppercut' || pose === 'backfist' || pose === 'throw_grab');
+      const useLF = inArc && (pose === 'roundhouse');
+      const useRF = inArc && (pose === 'knee_strike' || pose === 'high_kick' || pose === 'spin_kick' || pose === 'low_sweep' || pose === 'low_poke');
+
+      pool.sample('leftHand', f.rig.leftHandTip, f.rig.leftWristBase, trailColor, useLH, dt);
+      pool.sample('rightHand', f.rig.rightHandTip, f.rig.rightWristBase, trailColor, useRH, dt);
+      pool.sample('leftFoot', f.rig.leftFootTip, f.rig.leftAnkleBase, trailColor, useLF, dt);
+      pool.sample('rightFoot', f.rig.rightFootTip, f.rig.rightAnkleBase, trailColor, useRF, dt);
+    };
+
+    drive(this.p1, this.p1Trails);
+    drive(this.p2, this.p2Trails);
   }
 
   private updateCamera(dt: number): void {
     _mid.lerpVectors(this.p1.pos, this.p2.pos, 0.5);
     const sep = Math.hypot(this.p2.pos.x - this.p1.pos.x, this.p2.pos.z - this.p1.pos.z);
 
+    this.camZoomPunch = THREE.MathUtils.damp(this.camZoomPunch, 0, 5.5, dt);
+    this.camFovPunch = THREE.MathUtils.damp(this.camFovPunch, 0, 5.8, dt);
+
+    const targetFov = THREE.MathUtils.clamp(44 - this.camFovPunch, 34, 48);
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov = targetFov;
+      this.camera.updateProjectionMatrix();
+    }
+
     if (this.phase === 'TITLE') {
       const orbit = this.simTime * 0.22;
       _camGoal.set(Math.sin(orbit) * 6.2, 2.35, Math.cos(orbit) * 6.2);
       _lookGoal.set(0, 1.05, 0);
     } else if (this.phase === 'SELECT') {
-      // Crisp heroic framing directly facing both selected fighters!
       _camGoal.set(0, 2.05, 5.2);
       _lookGoal.set(0, 1.05, 0);
     } else {
       const axisAngle = Math.atan2(this.p2.pos.z - this.p1.pos.z, this.p2.pos.x - this.p1.pos.x);
-      // Mirror camera side for P2 online so each fighter always appears on their own left!
       const sideOffset = this.mode === 'online' && this.onlineRole === 'p2' ? -Math.PI / 2 : Math.PI / 2;
       const desiredCamAngle = axisAngle + sideOffset;
       let diff = desiredCamAngle - this.camAngle;
@@ -2106,12 +2566,12 @@ export class Rush3DEngine {
       while (diff < -Math.PI) diff += Math.PI * 2;
       this.camAngle += diff * (1 - Math.exp(-5.5 * dt));
 
-      const targetDist = THREE.MathUtils.clamp(4.45 + sep * 0.72, 5.1, 7.8);
-      this.camDist = THREE.MathUtils.damp(this.camDist, targetDist, 6, dt);
+      const targetDist = THREE.MathUtils.clamp(4.45 + sep * 0.72 - this.camZoomPunch, 3.85, 7.8);
+      this.camDist = THREE.MathUtils.damp(this.camDist, targetDist, 6.5, dt);
 
       _camGoal.set(
         _mid.x + Math.cos(this.camAngle) * this.camDist,
-        2.08 + Math.max(this.p1.pos.y, this.p2.pos.y) * 0.25,
+        2.08 + Math.max(this.p1.pos.y, this.p2.pos.y) * 0.25 - this.camZoomPunch * 0.16,
         _mid.z + Math.sin(this.camAngle) * this.camDist,
       );
       _lookGoal.set(_mid.x, 1.08 + Math.max(this.p1.pos.y, this.p2.pos.y) * 0.35, _mid.z);
@@ -2166,14 +2626,25 @@ export class Rush3DEngine {
       p1MoveName: this.p1.move?.name ?? '',
       p1Ducking: this.p1.holdingCrouch,
       p1Guarding: this.p1.holdingBack && !this.p1.move,
+      p1CrouchDash: this.p1.crouchDashFrames > 0,
       throwTechPrompt: Boolean(
         this.pendingThrow && (this.mode === 'local2p' || this.pendingThrow.defenderId === (this.onlineRole ?? 'p1')),
       ),
       throwTechDefender: this.pendingThrow?.defenderId ?? null,
+      throwBreakRequired: this.pendingThrow?.breakType ?? '1+2',
       winner: this.winner,
       distance: dist,
       onlineRole: this.onlineRole,
       onlinePingMs: this.onlinePingMs,
+      p1InputHistory: this.p1Buffer.getHistory(),
+      p2InputHistory: this.p2Buffer.getHistory(),
+      p1Device: this.p1Device,
+      p2Device: this.p2Device,
+      gamepadCount: this.gamepadCount,
+      slowMoActive: this.slowMoTimer > 0.05,
+      setFormat: this.setFormat,
+      p1SetWins: this.p1SetWins,
+      p2SetWins: this.p2SetWins,
     });
   }
 
@@ -2206,6 +2677,8 @@ export class Rush3DEngine {
     });
     this.fxGeoRing.dispose();
     this.fxGeoSpark.dispose();
+    this.p1Trails.dispose();
+    this.p2Trails.dispose();
     this.p1.rig.dispose();
     this.p2.rig.dispose();
     this.arena.dispose();

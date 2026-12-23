@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, List, Play, Shuffle } from 'lucide-react';
+import { ArrowLeft, Gamepad2, List, Play, Shuffle } from 'lucide-react';
 import { STAGE_LIST } from '../game/moves';
 import { getCharacterById, ROSTER } from '../game/roster';
 import { AiDifficulty, GameMode, StageId } from '../game/types';
@@ -10,6 +10,7 @@ interface CharacterSelectProps {
   stageId: StageId;
   difficulty: AiDifficulty;
   mode: GameMode;
+  gamepadCount?: number;
   onSelectP1: (id: string) => void;
   onSelectP2: (id: string) => void;
   onSelectStage: (id: StageId) => void;
@@ -26,6 +27,7 @@ export function CharacterSelect({
   stageId,
   difficulty,
   mode,
+  gamepadCount = 0,
   onSelectP1,
   onSelectP2,
   onSelectStage,
@@ -70,8 +72,14 @@ export function CharacterSelect({
           <h2 className="font-display text-3xl sm:text-4xl font-extrabold leading-none tracking-wider text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
             Select Fighter
           </h2>
-          <p className="mt-0.5 text-[11px] font-medium text-slate-200/85 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
-            16 Fighters · Unique 14-move sets & J+K throws
+          <p className="mt-0.5 flex items-center justify-center gap-2 text-[11px] font-medium text-slate-200/85 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
+            <span>16 Fighters · 20-move kits · Crouch Dash &amp; 1/2/1+2 throws</span>
+            {gamepadCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300 border border-emerald-400/40">
+                <Gamepad2 className="h-3 w-3" />
+                {gamepadCount} Pad{gamepadCount > 1 ? 's' : ''}
+              </span>
+            )}
           </p>
         </div>
 
